@@ -3,7 +3,8 @@ import { createServer } from 'http';
 import { config } from 'dotenv';
 import jwt from 'jsonwebtoken';
 import { readFile, writeFile, readdir, stat } from 'fs/promises';
-import { join, relative } from 'path';
+import { join, relative, resolve, normalize } from 'path';
+import { homedir } from 'os';
 import simpleGit from 'simple-git';
 import type {
   ClientMessage,
@@ -20,6 +21,31 @@ config();
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const JWT_SECRET = process.env.JWT_SECRET || 'development-secret-change-in-production';
 const API_KEY = process.env.API_KEY || '';
+
+// Allowed base directories for file operations (security)
+const ALLOWED_PATHS = [
+  homedir(),
+  '/tmp',
+  process.env.PROJECTS_DIR || '/root',
+].map(p => resolve(normalize(p)));
+
+/**
+ * Validate that a path is within allowed directories
+ * Prevents path traversal attacks
+ */
+function isPathAllowed(filePath: string): boolean {
+  const normalized = resolve(normalize(filePath));
+  return ALLOWED_PATHS.some(allowed => normalized.startsWith(allowed));
+}
+
+/**
+ * Validate path and throw if not allowed
+ */
+function validatePath(filePath: string, operation: string): void {
+  if (!isPathAllowed(filePath)) {
+    throw new Error(`Access denied: ${operation} not allowed for path outside permitted directories`);
+  }
+}
 
 // Initialize managers
 const sessionManager = new SessionManager();
@@ -217,18 +243,21 @@ async function handleMessage(ws: WebSocket, data: string): Promise<void> {
       }
 
       case 'read-file': {
+        validatePath(message.path, 'read');
         const content = await readFile(message.path, 'utf-8');
         send(ws, { type: 'file-content', path: message.path, content });
         break;
       }
 
       case 'write-file': {
+        validatePath(message.path, 'write');
         await writeFile(message.path, message.content, 'utf-8');
         send(ws, { type: 'file-saved', path: message.path });
         break;
       }
 
       case 'list-files': {
+        validatePath(message.path, 'list');
         const files = await listDirectory(message.path);
         send(ws, { type: 'file-list', path: message.path, files });
         break;
@@ -242,7 +271,7 @@ async function handleMessage(ws: WebSocket, data: string): Promise<void> {
 
       case 'git-diff': {
         const diff = await getGitDiff(message.projectPath, message.file);
-        send(ws, { type: 'git-diff-result', projectPath: message.projectPath, diff });
+        send(ws, { type: 'git-diff-result', projectPath: message.projectPath, file: message.file, diff });
         break;
       }
 

@@ -12,9 +12,10 @@ interface MessageListProps {
   isStreaming?: boolean;
   streamingContent?: string;
   showToolDetails?: boolean;
+  isLoading?: boolean;
 }
 
-export function MessageList({ messages, isStreaming, streamingContent, showToolDetails = true }: MessageListProps) {
+export function MessageList({ messages, isStreaming, streamingContent, showToolDetails = true, isLoading }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -28,7 +29,14 @@ export function MessageList({ messages, isStreaming, streamingContent, showToolD
       ref={scrollRef}
       className="flex-1 overflow-y-auto p-4 space-y-4 scrollbar-hide"
     >
-      {messages.length === 0 && !isStreaming && (
+      {isLoading && messages.length === 0 && (
+        <div className="flex flex-col items-center justify-center h-full text-muted-foreground">
+          <div className="h-8 w-8 border-2 border-primary border-t-transparent rounded-full animate-spin mb-4" />
+          <p className="text-center">Loading session history...</p>
+        </div>
+      )}
+
+      {!isLoading && messages.length === 0 && !isStreaming && (
         <div className="flex flex-col items-center justify-center h-full text-muted-foreground">
           <div className="text-4xl mb-4">💬</div>
           <p className="text-center">

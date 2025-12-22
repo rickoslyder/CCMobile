@@ -1,10 +1,11 @@
-import { readFile, readdir, stat } from 'fs/promises';
+import { readFile, readdir, stat, access } from 'fs/promises';
 import { join, basename, dirname } from 'path';
 import { homedir } from 'os';
 import { randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
 import { watch } from 'chokidar';
 import { glob } from 'glob';
+import { existsSync } from 'fs';
 import type {
   Session,
   Project,
@@ -352,16 +353,35 @@ export class SessionManager extends EventEmitter {
    * Try to decode project path from hash
    * Claude Code uses path encoding where slashes become dashes
    * e.g., "-root" -> "/root", "-home-user-projects" -> "/home/user/projects"
+   *
+   * The tricky part: folder names may contain dashes too!
+   * "-root-my-project" could be "/root/my/project" or "/root/my-project"
+   * We use a greedy approach: start with all slashes, then try combining segments
+   * until we find a path that exists.
    */
   private decodeProjectPath(hash: string): string {
     // Claude Code encodes paths by replacing / with -
-    // So "-root" becomes "/root", "-home-rkb-projects-foo" becomes "/home/rkb/projects/foo"
     if (hash.startsWith('-')) {
-      // Replace the leading dash with / and all other dashes with /
-      // But we need to be careful about paths with actual dashes in folder names
-      // The encoding is: replace all / with -
-      // So decoding is: replace all - with /
-      return hash.replace(/-/g, '/');
+      // First, try the naive decode (all dashes to slashes)
+      const naivePath = hash.replace(/-/g, '/');
+
+      // If it exists, use it
+      if (existsSync(naivePath)) {
+        return naivePath;
+      }
+
+      // Otherwise, try to find a path that exists by combining segments
+      // Split into segments (skip the first empty one from leading /)
+      const segments = naivePath.split('/').filter(Boolean);
+
+      // Try combining segments with dashes
+      const path = this.findExistingPath('/', segments);
+      if (path) {
+        return path;
+      }
+
+      // Fallback to naive decode
+      return naivePath;
     }
 
     // Try base64 as fallback (older versions might use this)
@@ -376,6 +396,36 @@ export class SessionManager extends EventEmitter {
 
     // Return hash as-is if we can't decode
     return hash;
+  }
+
+  /**
+   * Recursively try to find a valid path by combining segments
+   * This handles paths with dashes in folder names
+   */
+  private findExistingPath(basePath: string, remainingSegments: string[]): string | null {
+    if (remainingSegments.length === 0) {
+      return existsSync(basePath) ? basePath : null;
+    }
+
+    // Try progressively longer combinations of segments joined with dashes
+    for (let i = 1; i <= remainingSegments.length; i++) {
+      const combined = remainingSegments.slice(0, i).join('-');
+      const testPath = join(basePath, combined);
+
+      if (existsSync(testPath)) {
+        if (i === remainingSegments.length) {
+          // Used all segments
+          return testPath;
+        }
+        // Recurse with remaining segments
+        const result = this.findExistingPath(testPath, remainingSegments.slice(i));
+        if (result) {
+          return result;
+        }
+      }
+    }
+
+    return null;
   }
 
   /**

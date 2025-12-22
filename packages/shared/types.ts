@@ -31,7 +31,7 @@ export type ServerMessage =
   | { type: 'file-saved'; path: string }
   | { type: 'file-list'; path: string; files: FileEntry[] }
   | { type: 'git-status-result'; projectPath: string; status: GitStatus }
-  | { type: 'git-diff-result'; projectPath: string; diff: string }
+  | { type: 'git-diff-result'; projectPath: string; file?: string; diff: string }
   | { type: 'error'; message: string; code?: string }
   | { type: 'connected'; version: string };
 

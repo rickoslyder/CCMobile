@@ -40,7 +40,9 @@ export function useWebSocket(options: UseWebSocketOptions = {}) {
 
   // Connect to WebSocket
   const connect = useCallback(() => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
+    // Don't connect if already open or connecting
+    if (wsRef.current?.readyState === WebSocket.OPEN ||
+        wsRef.current?.readyState === WebSocket.CONNECTING) {
       return;
     }
 
@@ -126,6 +128,9 @@ export function useWebSocket(options: UseWebSocketOptions = {}) {
       wsRef.current.close(1000, 'User disconnect');
       wsRef.current = null;
     }
+
+    // Clear queued messages to prevent stale messages on reconnect
+    messageQueueRef.current = [];
 
     updateStatus('disconnected');
   }, [maxReconnectAttempts, updateStatus]);

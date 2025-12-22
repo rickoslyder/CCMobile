@@ -75,6 +75,7 @@ function HomePageContent() {
   const [messages, setMessages] = useState<ParsedMessage[]>([]);
   const [streamingContent, setStreamingContent] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
+  const [isLoadingMessages, setIsLoadingMessages] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [filesBrowserOpen, setFilesBrowserOpen] = useState(false);
@@ -151,6 +152,7 @@ function HomePageContent() {
         console.log('[App] Auto-loading session from URL/storage:', session.id);
         setCurrentSession(session);
         setMessages([]); // Clear while loading
+        setIsLoadingMessages(true);
         sendRef.current?.({ type: 'get-session-messages', sessionId: session.id });
         sendRef.current?.({ type: 'subscribe', sessionId: session.id });
         setPendingSessionLoad(null);
@@ -192,6 +194,7 @@ function HomePageContent() {
           ...m,
           timestamp: new Date(m.timestamp),
         })));
+        setIsLoadingMessages(false);
         break;
 
       case 'session-created': {
@@ -314,20 +317,12 @@ function HomePageContent() {
       }
 
       case 'git-diff-result': {
-        // Try both with and without file suffix since we might not track which file was requested
-        let resolver = gitDiffResolversRef.current.get(message.projectPath);
+        // Build key the same way we stored it
+        const key = message.file ? `${message.projectPath}:${message.file}` : message.projectPath;
+        const resolver = gitDiffResolversRef.current.get(key);
         if (resolver) {
           resolver(message.diff);
-          gitDiffResolversRef.current.delete(message.projectPath);
-        } else {
-          // Check all keys that start with this projectPath
-          for (const [key, res] of gitDiffResolversRef.current.entries()) {
-            if (key.startsWith(message.projectPath)) {
-              res(message.diff);
-              gitDiffResolversRef.current.delete(key);
-              break;
-            }
-          }
+          gitDiffResolversRef.current.delete(key);
         }
         break;
       }
@@ -415,6 +410,7 @@ function HomePageContent() {
   const resumeSession = useCallback((session: Session) => {
     setCurrentSession(session);
     setMessages([]); // Clear messages while loading
+    setIsLoadingMessages(true);
     // Request historical messages for this session
     send({ type: 'get-session-messages', sessionId: session.id });
     // Subscribe to future updates for this session
@@ -767,6 +763,7 @@ function HomePageContent() {
         isStreaming={isStreaming}
         streamingContent={streamingContent}
         showToolDetails={settings.showToolDetails}
+        isLoading={isLoadingMessages}
       />
 
       {/* Input */}

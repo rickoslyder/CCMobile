@@ -141,11 +141,13 @@ export function GitStatusDrawer({
   const handleShowDiff = useCallback(async (file: string) => {
     if (!projectPath) return;
 
+    // Clear stale diff immediately when switching files
+    setDiffContent(null);
+    setSelectedFile(file);
     setIsLoading(true);
     try {
       const diff = await onGetDiff(projectPath, file);
       setDiffContent(diff);
-      setSelectedFile(file);
     } catch (e) {
       setError('Failed to load diff');
       console.error('Failed to load diff:', e);
@@ -216,6 +218,10 @@ export function GitStatusDrawer({
               <Button variant="outline" onClick={loadStatus}>
                 Retry
               </Button>
+            </div>
+          ) : selectedFile && !diffContent ? (
+            <div className="flex items-center justify-center h-full">
+              <div className="h-8 w-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
             </div>
           ) : diffContent ? (
             <div className="p-4">

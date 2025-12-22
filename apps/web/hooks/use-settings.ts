@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 
 // Settings storage key
 const SETTINGS_KEY = 'ccm-settings';
@@ -135,17 +135,24 @@ export function useSettings() {
   const [settings, setSettingsState] = useState<Settings>(defaultSettings);
   const [isLoaded, setIsLoaded] = useState(false);
 
+  // Track current theme in a ref to avoid stale closure
+  const themeRef = useRef<Theme>('system');
+
   // Load settings on mount
   useEffect(() => {
     const loaded = loadSettings();
     setSettingsState(loaded);
+    themeRef.current = loaded.theme;
     applyTheme(loaded.theme);
     setIsLoaded(true);
+  }, []);
 
-    // Listen for system theme changes
+  // Listen for system theme changes (separate effect to use current state)
+  useEffect(() => {
     const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
     const handleChange = () => {
-      if (loaded.theme === 'system') {
+      // Use ref to get current theme value, avoiding stale closure
+      if (themeRef.current === 'system') {
         applyTheme('system');
       }
     };
@@ -165,6 +172,7 @@ export function useSettings() {
 
       // Apply theme immediately if changed
       if (key === 'theme') {
+        themeRef.current = value as Theme;
         applyTheme(value as Theme);
       }
 

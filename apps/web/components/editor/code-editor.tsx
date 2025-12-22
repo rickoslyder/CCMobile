@@ -36,6 +36,7 @@ export function CodeEditor({
   const viewRef = useRef<EditorView | null>(null);
   const [hasChanges, setHasChanges] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [showSaved, setShowSaved] = useState(false);
 
   // Determine language extension based on filename
   const getLanguageExtension = useCallback(() => {
@@ -81,6 +82,9 @@ export function CodeEditor({
       const currentContent = viewRef.current.state.doc.toString();
       await onSave(currentContent);
       setHasChanges(false);
+      // Show saved indicator briefly
+      setShowSaved(true);
+      setTimeout(() => setShowSaved(false), 2000);
     } finally {
       setIsSaving(false);
     }
@@ -191,6 +195,9 @@ export function CodeEditor({
           <span className="font-medium truncate">{filename}</span>
           {hasChanges && (
             <span className="text-xs text-muted-foreground">(unsaved)</span>
+          )}
+          {showSaved && (
+            <span className="text-xs text-green-600 dark:text-green-400">Saved!</span>
           )}
         </div>
 
