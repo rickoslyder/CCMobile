@@ -117,17 +117,19 @@ function HomePageContent() {
       setShowLogin(true);
     }
 
-    // Check for session in URL or localStorage
+    // Check for session in URL or localStorage (respecting autoResumeSession setting)
     const urlSession = searchParams.get('session');
     const storedSession = localStorage.getItem(LAST_SESSION_KEY);
+
+    // Always load URL session (explicit user intent), but localStorage only if setting enabled
     if (urlSession) {
       setPendingSessionLoad(urlSession);
-    } else if (storedSession) {
+    } else if (storedSession && settings.autoResumeSession) {
       setPendingSessionLoad(storedSession);
     }
 
     setIsInitialized(true);
-  }, [searchParams]);
+  }, [searchParams, settings.autoResumeSession]);
 
   // Update URL and localStorage when session changes
   useEffect(() => {
@@ -193,25 +195,37 @@ function HomePageContent() {
         break;
 
       case 'session-created': {
-        const newSession = {
-          id: message.sessionId,
-          projectId: '',
-          projectPath: message.projectPath,
-          projectName: message.projectPath.split('/').pop() || 'Unknown',
-          lastMessage: '',
-          lastMessageTimestamp: new Date().toISOString(),
-          messageCount: 0,
-          status: 'running' as const,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        };
-        setCurrentSession(newSession);
-        setMessages([]);
+        // Check if this is a resume of the current session (don't clear messages)
+        const currentSession = currentSessionRef.current;
+        const isResume = currentSession?.id === message.sessionId;
+
+        if (isResume) {
+          // Just update status, don't clear messages
+          console.log('[App] Session resumed:', message.sessionId);
+        } else {
+          // Truly new session - create and add to list
+          const newSession = {
+            id: message.sessionId,
+            projectId: '',
+            projectPath: message.projectPath,
+            projectName: message.projectPath.split('/').pop() || 'Unknown',
+            lastMessage: '',
+            lastMessageTimestamp: new Date().toISOString(),
+            messageCount: 0,
+            status: 'running' as const,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+          setCurrentSession(newSession);
+          setMessages([]);
+          // Add to sessions list so it appears in drawer
+          setSessions((prev) => [newSession, ...prev.filter(s => s.id !== message.sessionId)]);
+        }
 
         // Send pending message if there is one
         const pendingMessage = pendingMessageRef.current;
         if (pendingMessage) {
-          console.log('[App] Sending pending message to new session');
+          console.log('[App] Sending pending message to session');
           sendRef.current?.({ type: 'input', sessionId: message.sessionId, content: pendingMessage });
           pendingMessageRef.current = null;
           setIsStreaming(true);
@@ -221,7 +235,7 @@ function HomePageContent() {
 
       case 'output':
         if (message.stream) {
-          setStreamingContent((prev) => prev + message.content + '\n');
+          setStreamingContent((prev) => prev + message.content);
         } else {
           // Final message - use ref to get current streaming content
           const currentStreaming = streamingContentRef.current;
@@ -336,16 +350,30 @@ function HomePageContent() {
   // Handle connection status changes
   const handleStatusChange = useCallback((newStatus: ConnectionStatus) => {
     if (newStatus === 'error' || newStatus === 'disconnected') {
-      // If we had a token and got disconnected, it might be invalid
-      if (token && !showLogin) {
-        // Will attempt reconnect automatically
+      // Clear streaming state to prevent UI getting stuck
+      setIsStreaming(false);
+      // Finalize any streaming content as a message
+      const currentStreaming = streamingContentRef.current;
+      if (currentStreaming) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            content: currentStreaming + '\n\n*(Connection lost)*',
+            timestamp: new Date(),
+          },
+        ]);
+        setStreamingContent('');
       }
     }
-  }, [token, showLogin]);
+  }, []);
 
   // WebSocket connection - only connect if we have a token
+  // Use settings override if available, otherwise use env variable
+  const wsUrl = settings.wsUrlOverride || process.env.NEXT_PUBLIC_WS_URL;
   const { status, send, isConnected, disconnect } = useWebSocket({
-    url: process.env.NEXT_PUBLIC_WS_URL,
+    url: wsUrl,
     token: token,
     onMessage: handleMessage,
     onStatusChange: handleStatusChange,
@@ -665,7 +693,7 @@ function HomePageContent() {
           </h1>
           {currentSession && (
             <p className="text-xs text-muted-foreground">
-              {currentSession.messageCount} messages
+              {messages.length} messages
             </p>
           )}
         </div>
@@ -738,6 +766,7 @@ function HomePageContent() {
         messages={messages}
         isStreaming={isStreaming}
         streamingContent={streamingContent}
+        showToolDetails={settings.showToolDetails}
       />
 
       {/* Input */}

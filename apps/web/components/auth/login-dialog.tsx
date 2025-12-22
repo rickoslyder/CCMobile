@@ -26,6 +26,7 @@ export function LoginDialog({ open, onLogin, error, isConnecting }: LoginDialogP
     e.preventDefault();
     if (apiKey.trim()) {
       onLogin(apiKey.trim());
+      setApiKey(''); // Clear the input after submission
     }
   };
 

@@ -53,17 +53,20 @@ export function FileBrowserDrawer({
     }
   }, [projectPath, onListFiles]);
 
-  // Load files when drawer opens
+  // Load files when drawer opens (always refresh to catch changes)
   const handleOpenChange = useCallback((newOpen: boolean) => {
     onOpenChange(newOpen);
-    if (newOpen && projectPath && files.length === 0) {
+    if (newOpen && projectPath) {
+      // Always reload files when drawer opens to catch any changes
       loadRootFiles();
+      // Clear any previous error
+      setError(null);
     }
     if (!newOpen) {
       setSelectedFile(null);
       setFileContent('');
     }
-  }, [onOpenChange, projectPath, files.length, loadRootFiles]);
+  }, [onOpenChange, projectPath, loadRootFiles]);
 
   // Handle directory expansion
   const handleExpand = useCallback(async (path: string): Promise<FileEntry[]> => {

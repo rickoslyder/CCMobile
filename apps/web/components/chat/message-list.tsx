@@ -11,9 +11,10 @@ interface MessageListProps {
   messages: ParsedMessage[];
   isStreaming?: boolean;
   streamingContent?: string;
+  showToolDetails?: boolean;
 }
 
-export function MessageList({ messages, isStreaming, streamingContent }: MessageListProps) {
+export function MessageList({ messages, isStreaming, streamingContent, showToolDetails = true }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -37,7 +38,7 @@ export function MessageList({ messages, isStreaming, streamingContent }: Message
       )}
 
       {messages.map((message) => (
-        <Message key={message.id} message={message} />
+        <Message key={message.id} message={message} showToolDetails={showToolDetails} />
       ))}
 
       {isStreaming && streamingContent && (
@@ -60,9 +61,10 @@ export function MessageList({ messages, isStreaming, streamingContent }: Message
 interface MessageProps {
   message: ParsedMessage;
   isStreaming?: boolean;
+  showToolDetails?: boolean;
 }
 
-function Message({ message, isStreaming }: MessageProps) {
+function Message({ message, isStreaming, showToolDetails = true }: MessageProps) {
   const isUser = message.role === 'user';
 
   return (
@@ -80,8 +82,8 @@ function Message({ message, isStreaming }: MessageProps) {
             : 'bg-muted rounded-bl-md'
         )}
       >
-        {/* Tool uses with results */}
-        {message.toolUses && message.toolUses.length > 0 && (
+        {/* Tool uses with results (only if showToolDetails is enabled) */}
+        {showToolDetails && message.toolUses && message.toolUses.length > 0 && (
           <div className="mb-2 space-y-2">
             {message.toolUses.map((tool, i) => (
               <ToolUseDisplay key={tool.id || i} tool={tool} />
