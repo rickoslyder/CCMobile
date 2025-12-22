@@ -1,0 +1,26 @@
+{
+  "name": "claude-code-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "./scripts/start-dev.sh",
+    "build": "turbo run build",
+    "start": "./scripts/start-prod.sh",
+    "lint": "turbo run lint",
+    "clean": "turbo run clean && rm -rf node_modules",
+    "install:services": "./scripts/install.sh"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0",
+    "turbo": "^2.3.0",
+    "typescript": "^5.9.3"
+  },
+  "packageManager": "npm@10.8.0",
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -1,0 +1,23 @@
+[Unit]
+Description=Claude Code Mobile - Web App
+After=network.target claude-code-mobile.service
+Wants=claude-code-mobile.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/claude-code-mobile/apps/web
+EnvironmentFile=/root/claude-code-mobile/.env
+Environment=NODE_ENV=production
+Environment=PORT=3001
+ExecStart=/usr/bin/npm run start -- -p 3001
+Restart=on-failure
+RestartSec=10
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ccm-web
+
+[Install]
+WantedBy=multi-user.target

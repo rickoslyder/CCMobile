@@ -1,0 +1,26 @@
+[Unit]
+Description=Claude Code Mobile - WebSocket Server
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/claude-code-mobile
+EnvironmentFile=/root/claude-code-mobile/.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node /root/claude-code-mobile/apps/server/dist/index.js
+Restart=on-failure
+RestartSec=10
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ccm-server
+
+# Security hardening (optional)
+# NoNewPrivileges=true
+# ProtectSystem=strict
+# ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target
