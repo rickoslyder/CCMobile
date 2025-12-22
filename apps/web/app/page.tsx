@@ -2,13 +2,15 @@
 
 import { useState, useCallback, useMemo, useEffect, useRef, Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
-import { Menu, Plus, FolderOpen, Settings, Wifi, WifiOff, Loader2, LogOut } from 'lucide-react';
+import { Menu, Plus, FolderOpen, Settings, Wifi, WifiOff, Loader2, LogOut, GitBranch, FileCode } from 'lucide-react';
 import { useWebSocket, type ConnectionStatus } from '@/hooks/use-websocket';
 import { useSettings } from '@/hooks/use-settings';
 import { MessageList } from '@/components/chat/message-list';
 import { MessageInput } from '@/components/chat/message-input';
 import { LoginDialog } from '@/components/auth/login-dialog';
 import { SettingsDrawer } from '@/components/settings/settings-drawer';
+import { FileBrowserDrawer } from '@/components/files/file-browser-drawer';
+import { GitStatusDrawer } from '@/components/git/git-status-drawer';
 import { Button } from '@/components/ui/button';
 import {
   Drawer,
@@ -18,7 +20,7 @@ import {
   DrawerTrigger,
 } from '@/components/ui/drawer';
 import { cn, formatDate, truncate } from '@/lib/utils';
-import type { Session, Project, ParsedMessage, ServerMessage, ClientMessage } from '@claude-code-mobile/shared';
+import type { Session, Project, ParsedMessage, ServerMessage, ClientMessage, FileEntry, GitStatus } from '@claude-code-mobile/shared';
 
 const TOKEN_STORAGE_KEY = 'ccm-api-token';
 const LAST_SESSION_KEY = 'ccm-last-session';
@@ -75,6 +77,8 @@ function HomePageContent() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [filesBrowserOpen, setFilesBrowserOpen] = useState(false);
+  const [gitStatusOpen, setGitStatusOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pendingSessionLoad, setPendingSessionLoad] = useState<string | null>(null);
 
@@ -96,6 +100,13 @@ function HomePageContent() {
 
   // Ref to hold pending message when starting a new session
   const pendingMessageRef = useRef<string | null>(null);
+
+  // Refs for file/git operation promises
+  const fileListResolversRef = useRef<Map<string, (files: FileEntry[]) => void>>(new Map());
+  const fileReadResolversRef = useRef<Map<string, (content: string) => void>>(new Map());
+  const fileWriteResolversRef = useRef<Map<string, () => void>>(new Map());
+  const gitStatusResolversRef = useRef<Map<string, (status: GitStatus) => void>>(new Map());
+  const gitDiffResolversRef = useRef<Map<string, (diff: string) => void>>(new Map());
 
   // Load stored token and check for session in URL on mount
   useEffect(() => {
@@ -252,6 +263,61 @@ function HomePageContent() {
         }
         break;
 
+      case 'file-list': {
+        const resolver = fileListResolversRef.current.get(message.path);
+        if (resolver) {
+          resolver(message.files);
+          fileListResolversRef.current.delete(message.path);
+        }
+        break;
+      }
+
+      case 'file-content': {
+        const resolver = fileReadResolversRef.current.get(message.path);
+        if (resolver) {
+          resolver(message.content);
+          fileReadResolversRef.current.delete(message.path);
+        }
+        break;
+      }
+
+      case 'file-saved': {
+        const resolver = fileWriteResolversRef.current.get(message.path);
+        if (resolver) {
+          resolver();
+          fileWriteResolversRef.current.delete(message.path);
+        }
+        break;
+      }
+
+      case 'git-status-result': {
+        const resolver = gitStatusResolversRef.current.get(message.projectPath);
+        if (resolver) {
+          resolver(message.status);
+          gitStatusResolversRef.current.delete(message.projectPath);
+        }
+        break;
+      }
+
+      case 'git-diff-result': {
+        // Try both with and without file suffix since we might not track which file was requested
+        let resolver = gitDiffResolversRef.current.get(message.projectPath);
+        if (resolver) {
+          resolver(message.diff);
+          gitDiffResolversRef.current.delete(message.projectPath);
+        } else {
+          // Check all keys that start with this projectPath
+          for (const [key, res] of gitDiffResolversRef.current.entries()) {
+            if (key.startsWith(message.projectPath)) {
+              res(message.diff);
+              gitDiffResolversRef.current.delete(key);
+              break;
+            }
+          }
+        }
+        break;
+      }
+
       case 'error':
         console.error('[App] Server error:', message.message);
         if (message.code === 'AUTH_REQUIRED') {
@@ -352,6 +418,89 @@ function HomePageContent() {
       setIsStreaming(true);
     }
   }, [currentSession, send]);
+
+  // File browser handlers
+  const handleListFiles = useCallback(async (path: string): Promise<FileEntry[]> => {
+    return new Promise((resolve) => {
+      fileListResolversRef.current.set(path, resolve);
+      send({ type: 'list-files', path });
+      // Timeout after 10s
+      setTimeout(() => {
+        if (fileListResolversRef.current.has(path)) {
+          fileListResolversRef.current.delete(path);
+          resolve([]);
+        }
+      }, 10000);
+    });
+  }, [send]);
+
+  const handleReadFile = useCallback(async (path: string): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      fileReadResolversRef.current.set(path, resolve);
+      send({ type: 'read-file', path });
+      // Timeout after 10s
+      setTimeout(() => {
+        if (fileReadResolversRef.current.has(path)) {
+          fileReadResolversRef.current.delete(path);
+          reject(new Error('Read timeout'));
+        }
+      }, 10000);
+    });
+  }, [send]);
+
+  const handleWriteFile = useCallback(async (path: string, content: string): Promise<void> => {
+    return new Promise((resolve, reject) => {
+      fileWriteResolversRef.current.set(path, resolve);
+      send({ type: 'write-file', path, content });
+      // Timeout after 10s
+      setTimeout(() => {
+        if (fileWriteResolversRef.current.has(path)) {
+          fileWriteResolversRef.current.delete(path);
+          reject(new Error('Write timeout'));
+        }
+      }, 10000);
+    });
+  }, [send]);
+
+  // Git status handlers
+  const handleGetGitStatus = useCallback(async (path: string): Promise<GitStatus> => {
+    return new Promise((resolve) => {
+      gitStatusResolversRef.current.set(path, resolve);
+      send({ type: 'git-status', projectPath: path });
+      // Timeout after 10s
+      setTimeout(() => {
+        if (gitStatusResolversRef.current.has(path)) {
+          gitStatusResolversRef.current.delete(path);
+          resolve({
+            current: null,
+            tracking: null,
+            ahead: 0,
+            behind: 0,
+            staged: [],
+            modified: [],
+            deleted: [],
+            untracked: [],
+            conflicted: [],
+          });
+        }
+      }, 10000);
+    });
+  }, [send]);
+
+  const handleGetGitDiff = useCallback(async (path: string, file?: string): Promise<string> => {
+    return new Promise((resolve) => {
+      const key = file ? `${path}:${file}` : path;
+      gitDiffResolversRef.current.set(key, resolve);
+      send({ type: 'git-diff', projectPath: path, file });
+      // Timeout after 10s
+      setTimeout(() => {
+        if (gitDiffResolversRef.current.has(key)) {
+          gitDiffResolversRef.current.delete(key);
+          resolve('');
+        }
+      }, 10000);
+    });
+  }, [send]);
 
   // Connection status indicator
   const StatusIndicator = useMemo(() => {
@@ -521,9 +670,33 @@ function HomePageContent() {
           )}
         </div>
 
-        {/* Status & Settings */}
-        <div className="flex items-center gap-2">
+        {/* Status & Tools */}
+        <div className="flex items-center gap-1">
           {StatusIndicator}
+          <Button
+            variant="ghost"
+            size="icon"
+            disabled={!isConnected || !currentSession}
+            onClick={() => {
+              triggerHaptic();
+              setFilesBrowserOpen(true);
+            }}
+            title="Browse Files"
+          >
+            <FileCode className="h-5 w-5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            disabled={!isConnected || !currentSession}
+            onClick={() => {
+              triggerHaptic();
+              setGitStatusOpen(true);
+            }}
+            title="Git Status"
+          >
+            <GitBranch className="h-5 w-5" />
+          </Button>
           <Button
             variant="ghost"
             size="icon"
@@ -531,6 +704,7 @@ function HomePageContent() {
               triggerHaptic();
               setSettingsOpen(true);
             }}
+            title="Settings"
           >
             <Settings className="h-5 w-5" />
           </Button>
@@ -539,6 +713,25 @@ function HomePageContent() {
 
       {/* Settings Drawer */}
       <SettingsDrawer open={settingsOpen} onOpenChange={setSettingsOpen} />
+
+      {/* File Browser Drawer */}
+      <FileBrowserDrawer
+        open={filesBrowserOpen}
+        onOpenChange={setFilesBrowserOpen}
+        projectPath={currentSession?.projectPath || null}
+        onListFiles={handleListFiles}
+        onReadFile={handleReadFile}
+        onWriteFile={handleWriteFile}
+      />
+
+      {/* Git Status Drawer */}
+      <GitStatusDrawer
+        open={gitStatusOpen}
+        onOpenChange={setGitStatusOpen}
+        projectPath={currentSession?.projectPath || null}
+        onGetStatus={handleGetGitStatus}
+        onGetDiff={handleGetGitDiff}
+      />
 
       {/* Messages */}
       <MessageList
