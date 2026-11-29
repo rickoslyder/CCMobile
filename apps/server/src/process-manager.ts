@@ -48,11 +48,6 @@ export interface ProcessManagerOptions {
   maxStderrLineBytes?: number;
 }
 
-interface ParsedClaudeTextBlock {
-  type: string;
-  text?: string;
-}
-
 function extractTextContentFromUnknown(content: unknown): string {
   if (!content) return '';
   if (typeof content === 'string') return content;
@@ -580,5 +575,3 @@ export class ProcessManager extends EventEmitter {
     this.sessions.clear();
   }
 }
-
-export type { ParsedClaudeTextBlock };
