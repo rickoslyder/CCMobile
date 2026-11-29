@@ -2,17 +2,23 @@
 
 import { useEffect, useRef, useCallback, useState } from 'react';
 import { openDB, type IDBPDatabase, type DBSchema } from 'idb';
-import type { ClientMessage } from '@claude-code-mobile/shared';
+import type { ClientMessage, QueueItemState } from '@claude-code-mobile/shared';
+import {
+  OfflineQueueEngine,
+  type OfflineQueueStoreAdapter,
+  type StoredQueueEntry,
+} from '@/lib/offline-queue-core';
 
 interface OfflineQueueDB extends DBSchema {
   pendingMessages: {
     key: string;
     value: {
       id: string;
+      idempotencyKey?: string;
       message: ClientMessage;
       timestamp: number;
       attempts: number;
-      status: 'pending' | 'sending' | 'failed';
+      status: QueueItemState | 'pending';
     };
     indexes: { 'by-timestamp': number };
   };
@@ -38,58 +44,147 @@ interface OfflineQueueDB extends DBSchema {
 const DB_NAME = 'claude-code-mobile';
 const DB_VERSION = 1;
 
-export function useOfflineQueue() {
+function normalizeLegacyEntry(
+  raw: OfflineQueueDB['pendingMessages']['value']
+): StoredQueueEntry {
+  const status: QueueItemState = raw.status === 'pending' ? 'queued' : raw.status;
+  return {
+    id: raw.id,
+    idempotencyKey: raw.idempotencyKey || raw.id,
+    message: raw.message,
+    timestamp: raw.timestamp,
+    attempts: raw.attempts,
+    status,
+  };
+}
+
+function createIdbAdapter(db: IDBPDatabase<OfflineQueueDB>): OfflineQueueStoreAdapter {
+  return {
+    async add(entry) {
+      await db.add('pendingMessages', entry);
+    },
+    async put(entry) {
+      await db.put('pendingMessages', entry);
+    },
+    async get(id) {
+      const item = await db.get('pendingMessages', id);
+      return item ? normalizeLegacyEntry(item) : undefined;
+    },
+    async delete(id) {
+      await db.delete('pendingMessages', id);
+    },
+    async getAllOrdered() {
+      const items = await db.getAllFromIndex('pendingMessages', 'by-timestamp');
+      return items.map(normalizeLegacyEntry);
+    },
+    async count() {
+      return db.count('pendingMessages');
+    },
+    async clear() {
+      await db.clear('pendingMessages');
+    },
+  };
+}
+
+export function useOfflineQueue(defaultSendFn?: (message: ClientMessage) => Promise<boolean>) {
   const dbRef = useRef<IDBPDatabase<OfflineQueueDB> | null>(null);
+  const engineRef = useRef<OfflineQueueEngine | null>(null);
+  const mountedRef = useRef(true);
+  const sendFnRef = useRef(defaultSendFn);
+
   const [isOnline, setIsOnline] = useState(
     typeof window !== 'undefined' ? navigator.onLine : true
   );
   const [pendingCount, setPendingCount] = useState(0);
   const [isSyncing, setIsSyncing] = useState(false);
 
-  // Initialize IndexedDB
   useEffect(() => {
+    sendFnRef.current = defaultSendFn;
+  }, [defaultSendFn]);
+
+  const updatePendingCount = useCallback(async () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    try {
+      const count = await engine.count();
+      if (mountedRef.current) {
+        setPendingCount(count);
+      }
+    } catch (error) {
+      console.error('[OfflineQueue] Failed to count pending:', error);
+    }
+  }, []);
+
+  const syncPendingMessages = useCallback(
+    async (sendFn?: (message: ClientMessage) => Promise<boolean>) => {
+      const engine = engineRef.current;
+      const effectiveSend = sendFn ?? sendFnRef.current;
+      if (!engine || !effectiveSend) return;
+
+      if (mountedRef.current) setIsSyncing(true);
+      try {
+        await engine.sync(effectiveSend);
+      } finally {
+        if (mountedRef.current) setIsSyncing(false);
+        await updatePendingCount();
+      }
+    },
+    [updatePendingCount]
+  );
+
+  // Initialize IndexedDB & recover any stranded in-flight entries
+  useEffect(() => {
+    mountedRef.current = true;
+    let active = true;
+
     const initDB = async () => {
       try {
         const db = await openDB<OfflineQueueDB>(DB_NAME, DB_VERSION, {
-          upgrade(db) {
-            // Pending messages store
-            if (!db.objectStoreNames.contains('pendingMessages')) {
-              const store = db.createObjectStore('pendingMessages', { keyPath: 'id' });
+          upgrade(upgradeDb) {
+            if (!upgradeDb.objectStoreNames.contains('pendingMessages')) {
+              const store = upgradeDb.createObjectStore('pendingMessages', { keyPath: 'id' });
               store.createIndex('by-timestamp', 'timestamp');
             }
-
-            // Cached sessions store
-            if (!db.objectStoreNames.contains('cachedSessions')) {
-              db.createObjectStore('cachedSessions', { keyPath: 'sessionId' });
+            if (!upgradeDb.objectStoreNames.contains('cachedSessions')) {
+              upgradeDb.createObjectStore('cachedSessions', { keyPath: 'sessionId' });
             }
-
-            // Settings store
-            if (!db.objectStoreNames.contains('settings')) {
-              db.createObjectStore('settings');
+            if (!upgradeDb.objectStoreNames.contains('settings')) {
+              upgradeDb.createObjectStore('settings');
             }
           },
         });
 
+        if (!active) {
+          db.close();
+          return;
+        }
+
         dbRef.current = db;
+        const engine = new OfflineQueueEngine(createIdbAdapter(db));
+        engineRef.current = engine;
+        await engine.recoverInFlight();
         await updatePendingCount();
       } catch (error) {
         console.error('[OfflineQueue] Failed to initialize DB:', error);
       }
     };
 
-    initDB();
+    void initDB();
 
     return () => {
+      active = false;
+      mountedRef.current = false;
       dbRef.current?.close();
+      dbRef.current = null;
+      engineRef.current = null;
     };
-  }, []);
+  }, [updatePendingCount]);
 
-  // Listen for online/offline events
+  // Listen for online/offline events using current syncPendingMessages & sendFnRef
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
-      // Trigger sync when coming back online
-      syncPendingMessages();
+      void syncPendingMessages();
     };
 
     const handleOffline = () => {
@@ -103,134 +198,51 @@ export function useOfflineQueue() {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, []);
+  }, [syncPendingMessages]);
 
-  // Update pending count
-  const updatePendingCount = async () => {
-    if (!dbRef.current) return;
-
-    try {
-      const count = await dbRef.current.count('pendingMessages');
-      setPendingCount(count);
-    } catch (error) {
-      console.error('[OfflineQueue] Failed to count pending:', error);
-    }
-  };
-
-  // Enqueue a message for later sending
-  const enqueueMessage = useCallback(async (message: ClientMessage): Promise<string> => {
-    if (!dbRef.current) {
-      throw new Error('Database not initialized');
-    }
-
-    const id = crypto.randomUUID();
-    const entry = {
-      id,
-      message,
-      timestamp: Date.now(),
-      attempts: 0,
-      status: 'pending' as const,
-    };
-
-    await dbRef.current.add('pendingMessages', entry);
-    await updatePendingCount();
-
-    console.log('[OfflineQueue] Enqueued message:', id);
-    return id;
-  }, []);
-
-  // Get all pending messages
-  const getPendingMessages = useCallback(async () => {
-    if (!dbRef.current) return [];
-
-    const messages = await dbRef.current.getAllFromIndex(
-      'pendingMessages',
-      'by-timestamp'
-    );
-
-    return messages.filter((m) => m.status === 'pending');
-  }, []);
-
-  // Mark a message as sent and remove it
-  const markAsSent = useCallback(async (id: string) => {
-    if (!dbRef.current) return;
-
-    await dbRef.current.delete('pendingMessages', id);
-    await updatePendingCount();
-
-    console.log('[OfflineQueue] Marked as sent:', id);
-  }, []);
-
-  // Mark a message as failed
-  const markAsFailed = useCallback(async (id: string) => {
-    if (!dbRef.current) return;
-
-    const entry = await dbRef.current.get('pendingMessages', id);
-    if (entry) {
-      entry.status = 'failed';
-      entry.attempts += 1;
-      await dbRef.current.put('pendingMessages', entry);
-    }
-
-    console.log('[OfflineQueue] Marked as failed:', id);
-  }, []);
-
-  // Sync pending messages
-  const syncPendingMessages = useCallback(async (
-    sendFn?: (message: ClientMessage) => Promise<boolean>
-  ) => {
-    if (!dbRef.current || !sendFn || isSyncing) return;
-
-    setIsSyncing(true);
-    console.log('[OfflineQueue] Starting sync...');
-
-    try {
-      const pending = await getPendingMessages();
-
-      for (const entry of pending) {
-        try {
-          // Update status to sending
-          entry.status = 'sending';
-          await dbRef.current.put('pendingMessages', entry);
-
-          // Try to send
-          const success = await sendFn(entry.message);
-
-          if (success) {
-            await markAsSent(entry.id);
-          } else {
-            await markAsFailed(entry.id);
-          }
-        } catch (error) {
-          console.error('[OfflineQueue] Failed to sync message:', error);
-          await markAsFailed(entry.id);
-        }
+  const enqueueMessage = useCallback(
+    async (message: ClientMessage): Promise<string> => {
+      const engine = engineRef.current;
+      if (!engine) {
+        throw new Error('Database not initialized');
       }
-    } finally {
-      setIsSyncing(false);
+      const id = await engine.enqueue(message);
       await updatePendingCount();
-      console.log('[OfflineQueue] Sync complete');
-    }
-  }, [getPendingMessages, markAsSent, markAsFailed, isSyncing]);
+      return id;
+    },
+    [updatePendingCount]
+  );
 
-  // Cache session messages
-  const cacheSession = useCallback(async (
-    sessionId: string,
-    messages: Array<{ id: string; role: 'user' | 'assistant' | 'system'; content: string; timestamp: Date }>
-  ) => {
-    if (!dbRef.current) return;
-
-    await dbRef.current.put('cachedSessions', {
-      sessionId,
-      messages: messages.map((m) => ({
-        ...m,
-        timestamp: m.timestamp.getTime(),
-      })),
-      updatedAt: Date.now(),
-    });
+  const getPendingMessages = useCallback(async () => {
+    const engine = engineRef.current;
+    if (!engine) return [];
+    return engine.getQueuedMessages();
   }, []);
 
-  // Get cached session
+  const cacheSession = useCallback(
+    async (
+      sessionId: string,
+      messages: Array<{
+        id: string;
+        role: 'user' | 'assistant' | 'system';
+        content: string;
+        timestamp: Date;
+      }>
+    ) => {
+      if (!dbRef.current) return;
+
+      await dbRef.current.put('cachedSessions', {
+        sessionId,
+        messages: messages.map((m) => ({
+          ...m,
+          timestamp: m.timestamp.getTime(),
+        })),
+        updatedAt: Date.now(),
+      });
+    },
+    []
+  );
+
   const getCachedSession = useCallback(async (sessionId: string) => {
     if (!dbRef.current) return null;
 
@@ -246,24 +258,27 @@ export function useOfflineQueue() {
     };
   }, []);
 
-  // Clear all offline data
   const clearAll = useCallback(async () => {
     if (!dbRef.current) return;
 
     await dbRef.current.clear('pendingMessages');
     await dbRef.current.clear('cachedSessions');
     await updatePendingCount();
+  }, [updatePendingCount]);
 
-    console.log('[OfflineQueue] Cleared all data');
-  }, []);
-
-  // Register background sync
   const registerBackgroundSync = useCallback(async () => {
-    if ('serviceWorker' in navigator && 'sync' in (window as unknown as { SyncManager?: unknown })) {
+    if ('serviceWorker' in navigator && 'SyncManager' in window) {
       try {
         const registration = await navigator.serviceWorker.ready;
-        await (registration as unknown as { sync: { register: (tag: string) => Promise<void> } }).sync.register('sync-messages');
-        console.log('[OfflineQueue] Background sync registered');
+        if (
+          'sync' in registration &&
+          typeof registration.sync === 'object' &&
+          registration.sync !== null &&
+          'register' in registration.sync &&
+          typeof registration.sync.register === 'function'
+        ) {
+          await registration.sync.register('sync-messages');
+        }
       } catch (error) {
         console.error('[OfflineQueue] Failed to register background sync:', error);
       }

@@ -1,56 +1,138 @@
 import webpush from 'web-push';
+import {
+  LIMITS,
+  validatePushEndpoint,
+  validatePushSubscription,
+  type ValidatedPushSubscription,
+} from '@claude-code-mobile/shared';
+import { atomicWriteJsonFile, readValidatedJsonFile } from './primitives/atomic-store.js';
 
-interface PushSubscription {
-  endpoint: string;
-  keys: {
-    p256dh: string;
-    auth: string;
-  };
+export interface PushServiceOptions {
+  storePath?: string;
+  maxSubscriptions?: number;
+}
+
+function getHttpStatusCode(error: unknown): number | undefined {
+  if (
+    error &&
+    typeof error === 'object' &&
+    'statusCode' in error &&
+    typeof error.statusCode === 'number'
+  ) {
+    return error.statusCode;
+  }
+  return undefined;
+}
+
+function maskEndpointForLog(endpoint: string): string {
+  try {
+    const parsed = new URL(endpoint);
+    return `${parsed.origin}/...(${endpoint.length} chars)`;
+  } catch {
+    return '[invalid-endpoint]';
+  }
 }
 
 export class PushService {
-  private subscriptions: Map<string, PushSubscription> = new Map();
-  private isConfigured: boolean = false;
+  private readonly subscriptions = new Map<string, ValidatedPushSubscription>();
+  private readonly maxSubscriptions: number;
+  private readonly storePath?: string;
+  private isConfigured = false;
 
-  constructor() {
+  constructor(options: PushServiceOptions = {}) {
+    this.maxSubscriptions = Math.max(
+      1,
+      Math.min(LIMITS.MAX_PUSH_SUBSCRIPTIONS, options.maxSubscriptions ?? LIMITS.MAX_PUSH_SUBSCRIPTIONS)
+    );
+    this.storePath = options.storePath;
+
     const vapidPublicKey = process.env.VAPID_PUBLIC_KEY;
     const vapidPrivateKey = process.env.VAPID_PRIVATE_KEY;
     const vapidEmail = process.env.VAPID_EMAIL;
 
     if (vapidPublicKey && vapidPrivateKey && vapidEmail) {
-      webpush.setVapidDetails(
-        `mailto:${vapidEmail}`,
-        vapidPublicKey,
-        vapidPrivateKey
-      );
+      webpush.setVapidDetails(`mailto:${vapidEmail}`, vapidPublicKey, vapidPrivateKey);
       this.isConfigured = true;
-      console.log('[PushService] VAPID configured');
-    } else {
-      console.log('[PushService] VAPID not configured - push notifications disabled');
     }
   }
 
-  /**
-   * Register a subscription
-   */
-  addSubscription(subscription: PushSubscription): void {
-    this.subscriptions.set(subscription.endpoint, subscription);
-    console.log(`[PushService] Added subscription: ${subscription.endpoint}`);
+  async loadFromDisk(): Promise<void> {
+    if (!this.storePath) return;
+    const loaded = await readValidatedJsonFile(
+      this.storePath,
+      (raw): ValidatedPushSubscription[] | null => {
+        if (!Array.isArray(raw)) return null;
+        const valid: ValidatedPushSubscription[] = [];
+        for (const item of raw) {
+          const checked = validatePushSubscription(item);
+          if (checked.ok) {
+            valid.push(checked.value);
+          }
+          if (valid.length >= this.maxSubscriptions) break;
+        }
+        return valid;
+      },
+      LIMITS.MAX_FILE_READ_BYTES
+    );
+
+    if (!loaded) return;
+    this.subscriptions.clear();
+    for (const sub of loaded) {
+      this.subscriptions.set(sub.endpoint, sub);
+    }
+  }
+
+  async persistToDisk(): Promise<void> {
+    if (!this.storePath) return;
+    await atomicWriteJsonFile(this.storePath, Array.from(this.subscriptions.values()), 0o600);
   }
 
   /**
-   * Remove a subscription
+   * Validate and register a push subscription (bounded FIFO eviction).
    */
-  removeSubscription(endpoint: string): void {
-    this.subscriptions.delete(endpoint);
-    console.log(`[PushService] Removed subscription: ${endpoint}`);
+  addSubscription(subscription: unknown): boolean {
+    const checked = validatePushSubscription(subscription);
+    if (!checked.ok) {
+      throw new Error(checked.error);
+    }
+
+    const endpoint = checked.value.endpoint;
+    if (this.subscriptions.has(endpoint)) {
+      this.subscriptions.delete(endpoint);
+    }
+    while (this.subscriptions.size >= this.maxSubscriptions) {
+      const oldestKey = this.subscriptions.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.subscriptions.delete(oldestKey);
+    }
+
+    this.subscriptions.set(endpoint, checked.value);
+    if (this.storePath) {
+      void this.persistToDisk().catch(() => {});
+    }
+    return true;
   }
 
   /**
-   * Send notification to a specific subscription
+   * Remove a subscription by endpoint
+   */
+  removeSubscription(endpoint: string): boolean {
+    const checked = validatePushEndpoint(endpoint);
+    if (!checked.ok) {
+      return false;
+    }
+    const removed = this.subscriptions.delete(checked.value);
+    if (removed && this.storePath) {
+      void this.persistToDisk().catch(() => {});
+    }
+    return removed;
+  }
+
+  /**
+   * Send notification to a specific validated subscription
    */
   async sendToSubscription(
-    subscription: PushSubscription,
+    subscription: ValidatedPushSubscription,
     payload: {
       title: string;
       body: string;
@@ -59,32 +141,27 @@ export class PushService {
     }
   ): Promise<boolean> {
     if (!this.isConfigured) {
-      console.log('[PushService] Cannot send - not configured');
       return false;
     }
 
     try {
-      await webpush.sendNotification(
-        subscription,
-        JSON.stringify(payload)
-      );
-      console.log(`[PushService] Sent notification to ${subscription.endpoint}`);
+      await webpush.sendNotification(subscription, JSON.stringify(payload));
       return true;
     } catch (error: unknown) {
-      const err = error as { statusCode?: number };
-      console.error('[PushService] Failed to send:', error);
+      const statusCode = getHttpStatusCode(error);
+      console.error(
+        `[PushService] Failed to send to ${maskEndpointForLog(subscription.endpoint)} (status=${statusCode ?? 'unknown'})`
+      );
 
-      // Remove invalid subscriptions
-      if (err.statusCode === 410 || err.statusCode === 404) {
+      if (statusCode === 410 || statusCode === 404) {
         this.removeSubscription(subscription.endpoint);
       }
-
       return false;
     }
   }
 
   /**
-   * Send notification to all subscriptions
+   * Send notification to all subscriptions (iterates snapshot to avoid concurrent mutation issues)
    */
   async broadcast(payload: {
     title: string;
@@ -97,23 +174,15 @@ export class PushService {
     }
 
     let sent = 0;
-
-    for (const subscription of this.subscriptions.values()) {
+    const snapshot = Array.from(this.subscriptions.values());
+    for (const subscription of snapshot) {
       const success = await this.sendToSubscription(subscription, payload);
-      if (success) sent++;
+      if (success) sent += 1;
     }
-
-    console.log(`[PushService] Broadcast sent to ${sent}/${this.subscriptions.size} subscriptions`);
     return sent;
   }
 
-  /**
-   * Notify when a task/session completes
-   */
-  async notifyTaskComplete(
-    sessionId: string,
-    projectName: string
-  ): Promise<void> {
+  async notifyTaskComplete(sessionId: string, projectName: string): Promise<void> {
     await this.broadcast({
       title: 'Claude Code',
       body: `Task completed in ${projectName}`,
@@ -122,13 +191,7 @@ export class PushService {
     });
   }
 
-  /**
-   * Notify on error
-   */
-  async notifyError(
-    sessionId: string,
-    errorMessage: string
-  ): Promise<void> {
+  async notifyError(sessionId: string, errorMessage: string): Promise<void> {
     await this.broadcast({
       title: 'Claude Code Error',
       body: errorMessage,
@@ -137,9 +200,6 @@ export class PushService {
     });
   }
 
-  /**
-   * Get subscription count
-   */
   get subscriptionCount(): number {
     return this.subscriptions.size;
   }

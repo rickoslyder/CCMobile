@@ -19,7 +19,7 @@ interface CodeEditorProps {
   content: string;
   filename: string;
   onChange?: (content: string) => void;
-  onSave?: (content: string) => void;
+  onSave?: (content: string) => void | Promise<void>;
   readOnly?: boolean;
   className?: string;
 }
@@ -34,11 +34,34 @@ export function CodeEditor({
 }: CodeEditorProps) {
   const editorRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const initialContentRef = useRef(content);
+  const onChangeRef = useRef(onChange);
+  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
   const [hasChanges, setHasChanges] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [showSaved, setShowSaved] = useState(false);
 
-  // Determine language extension based on filename
+  useEffect(() => {
+    onChangeRef.current = onChange;
+  }, [onChange]);
+
+  useEffect(() => {
+    initialContentRef.current = content;
+  }, [content]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (savedTimerRef.current !== null) {
+        clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const getLanguageExtension = useCallback(() => {
     const ext = filename.split('.').pop()?.toLowerCase();
 
@@ -73,7 +96,6 @@ export function CodeEditor({
     }
   }, [filename]);
 
-  // Handle save
   const handleSave = useCallback(async () => {
     if (!viewRef.current || !onSave) return;
 
@@ -81,36 +103,48 @@ export function CodeEditor({
     try {
       const currentContent = viewRef.current.state.doc.toString();
       await onSave(currentContent);
+      if (!mountedRef.current) return;
       setHasChanges(false);
-      // Show saved indicator briefly
       setShowSaved(true);
-      setTimeout(() => setShowSaved(false), 2000);
+      if (savedTimerRef.current !== null) {
+        clearTimeout(savedTimerRef.current);
+      }
+      savedTimerRef.current = setTimeout(() => {
+        savedTimerRef.current = null;
+        if (mountedRef.current) {
+          setShowSaved(false);
+        }
+      }, 2000);
     } finally {
-      setIsSaving(false);
+      if (mountedRef.current) {
+        setIsSaving(false);
+      }
     }
   }, [onSave]);
 
-  // Initialize editor
+  const handleSaveRef = useRef(handleSave);
+  useEffect(() => {
+    handleSaveRef.current = handleSave;
+  }, [handleSave]);
+
+  // Create CodeMirror view only when filename or readOnly changes (NOT on every content edit)
   useEffect(() => {
     if (!editorRef.current) return;
 
-    // Clear any existing editor
     if (viewRef.current) {
       viewRef.current.destroy();
     }
 
-    // Create custom keymap for save
     const saveKeymap = keymap.of([
       {
         key: 'Mod-s',
         run: () => {
-          handleSave();
+          void handleSaveRef.current();
           return true;
         },
       },
     ]);
 
-    // Create extensions
     const extensions = [
       basicSetup,
       oneDark,
@@ -145,32 +179,31 @@ export function CodeEditor({
       EditorView.updateListener.of((update) => {
         if (update.docChanged) {
           setHasChanges(true);
-          onChange?.(update.state.doc.toString());
+          onChangeRef.current?.(update.state.doc.toString());
         }
       }),
     ];
 
-    // Create editor state
     const state = EditorState.create({
-      doc: content,
+      doc: initialContentRef.current,
       extensions,
     });
 
-    // Create editor view
     const view = new EditorView({
       state,
       parent: editorRef.current,
     });
 
     viewRef.current = view;
+    setHasChanges(false);
 
     return () => {
       view.destroy();
       viewRef.current = null;
     };
-  }, [content, filename, readOnly, getLanguageExtension, onChange, handleSave]);
+  }, [filename, readOnly, getLanguageExtension]);
 
-  // Update content when it changes externally
+  // Synchronize external content updates without destroying the editor
   useEffect(() => {
     if (viewRef.current) {
       const currentContent = viewRef.current.state.doc.toString();
@@ -189,7 +222,6 @@ export function CodeEditor({
 
   return (
     <div className={cn('flex flex-col h-full', className)}>
-      {/* Toolbar */}
       <div className="flex items-center justify-between px-3 py-2 border-b bg-muted/30">
         <div className="flex items-center gap-2 text-sm">
           <span className="font-medium truncate">{filename}</span>
@@ -205,7 +237,7 @@ export function CodeEditor({
           <Button
             variant="ghost"
             size="sm"
-            onClick={handleSave}
+            onClick={() => void handleSave()}
             disabled={!hasChanges || isSaving}
             className="gap-1"
           >
@@ -217,11 +249,7 @@ export function CodeEditor({
         )}
       </div>
 
-      {/* Editor */}
-      <div
-        ref={editorRef}
-        className="flex-1 overflow-hidden"
-      />
+      <div ref={editorRef} className="flex-1 overflow-hidden" />
     </div>
   );
 }

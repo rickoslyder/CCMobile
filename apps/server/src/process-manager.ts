@@ -1,456 +1,584 @@
-import { spawn, ChildProcess } from 'child_process';
-import { randomUUID } from 'crypto';
-import { EventEmitter } from 'events';
-import type { SessionStatus } from '@claude-code-mobile/shared';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { stat } from 'node:fs/promises';
+import {
+  LIMITS,
+  isPlainObject,
+  isProcessTerminal,
+  processAcceptsInput,
+  processHoldsChild,
+  processStateToSessionStatus,
+  transitionProcess,
+  validateSessionId,
+  type ProcessLifecycleState,
+  type SessionStatus,
+} from '@claude-code-mobile/shared';
+import type { PathJail } from './primitives/path-jail.js';
+import {
+  BoundedLineBuffer,
+  buildClaudeArgs,
+  buildSanitizedChildEnv,
+} from './primitives/subprocess.js';
 
 export interface ClaudeSession {
-  id: string;
-  projectPath: string;
-  process: ChildProcess;
+  readonly id: string;
+  readonly generation: number;
+  readonly projectPath: string;
+  readonly process: ChildProcess;
+  lifecycleState: ProcessLifecycleState;
   status: SessionStatus;
-  createdAt: Date;
+  readonly createdAt: Date;
   lastActivity: Date;
+  sigtermTimer?: ReturnType<typeof setTimeout>;
+  sigkillTimer?: ReturnType<typeof setTimeout>;
+  finalized: boolean;
+  readonly exitPromise: Promise<void>;
+  readonly resolveExit: () => void;
 }
 
 export interface ProcessManagerOptions {
   claudePath?: string;
   maxConcurrentSessions?: number;
+  pathJail?: PathJail;
+  stopGraceMs?: number;
+  sigkillGraceMs?: number;
+  cleanupSigkillMs?: number;
+  maxStdoutLineBytes?: number;
+  maxStderrLineBytes?: number;
 }
 
-// Claude CLI stream-json event types
-interface ClaudeEvent {
+interface ParsedClaudeTextBlock {
   type: string;
-  subtype?: string;
-  session_id?: string;
-  message?: {
-    role?: string;
-    content?: string | Array<{ type: string; text?: string }>;
-  };
-  content?: string | Array<{ type: string; text?: string }>;
-  uuid?: string;
-  // stream_event specific fields
-  event?: {
-    type: string;
-    content_block?: {
-      type: string;
-      text?: string;
-    };
-    delta?: {
-      type: string;
-      text?: string;
-    };
-  };
+  text?: string;
+}
+
+function extractTextContentFromUnknown(content: unknown): string {
+  if (!content) return '';
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      if (
+        isPlainObject(block) &&
+        block.type === 'text' &&
+        typeof block.text === 'string' &&
+        block.text.length > 0
+      ) {
+        parts.push(block.text);
+      }
+    }
+    return parts.join('\n');
+  }
+  return '';
+}
+
+function extractMessageContent(event: Record<string, unknown>): string {
+  if (isPlainObject(event.message) && event.message.content !== undefined) {
+    return extractTextContentFromUnknown(event.message.content);
+  }
+  return extractTextContentFromUnknown(event.content);
 }
 
 export class ProcessManager extends EventEmitter {
-  private sessions: Map<string, ClaudeSession> = new Map();
-  private claudePath: string;
-  private maxConcurrentSessions: number;
+  private readonly sessions = new Map<string, ClaudeSession>();
+  private readonly inFlightStarts = new Map<string, Promise<string>>();
+  private readonly claudePath: string;
+  private readonly maxConcurrentSessions: number;
+  private readonly pathJail?: PathJail;
+  private readonly stopGraceMs: number;
+  private readonly sigkillGraceMs: number;
+  private readonly cleanupSigkillMs: number;
+  private readonly maxStdoutLineBytes: number;
+  private readonly maxStderrLineBytes: number;
+  private nextGeneration = 0;
 
   constructor(options: ProcessManagerOptions = {}) {
     super();
     this.claudePath = options.claudePath || 'claude';
-    this.maxConcurrentSessions = options.maxConcurrentSessions || 5;
+    const requestedMax = options.maxConcurrentSessions ?? LIMITS.DEFAULT_MAX_CONCURRENT_SESSIONS;
+    this.maxConcurrentSessions = Math.max(
+      1,
+      Math.min(LIMITS.MAX_CONCURRENT_SESSIONS_HARD_CAP, Math.floor(requestedMax))
+    );
+    this.pathJail = options.pathJail;
+    this.stopGraceMs = Math.max(0, options.stopGraceMs ?? 2000);
+    this.sigkillGraceMs = Math.max(this.stopGraceMs + 50, options.sigkillGraceMs ?? 4500);
+    this.cleanupSigkillMs = Math.max(50, options.cleanupSigkillMs ?? 1500);
+    this.maxStdoutLineBytes = options.maxStdoutLineBytes ?? LIMITS.MAX_STDOUT_LINE_BUFFER_BYTES;
+    this.maxStderrLineBytes = options.maxStderrLineBytes ?? LIMITS.MAX_STDERR_LINE_BUFFER_BYTES;
+  }
+
+  private clearSessionTimers(session: ClaudeSession): void {
+    if (session.sigtermTimer) {
+      clearTimeout(session.sigtermTimer);
+      session.sigtermTimer = undefined;
+    }
+    if (session.sigkillTimer) {
+      clearTimeout(session.sigkillTimer);
+      session.sigkillTimer = undefined;
+    }
+  }
+
+  private setLifecycleState(session: ClaudeSession, next: ProcessLifecycleState): void {
+    session.lifecycleState = next;
+    session.status = processStateToSessionStatus(next);
+  }
+
+  private finalizeSession(
+    session: ClaudeSession,
+    event: 'exit_ok' | 'exit_err' | 'spawn_err',
+    code: number | null,
+    signal: NodeJS.Signals | null
+  ): void {
+    if (session.finalized) return;
+    session.finalized = true;
+    this.clearSessionTimers(session);
+
+    const next = transitionProcess(session.lifecycleState, event);
+    if (next) {
+      this.setLifecycleState(session, next);
+    }
+
+    // Only delete map slot if this exact generation still owns it
+    const current = this.sessions.get(session.id);
+    if (current?.generation === session.generation) {
+      this.sessions.delete(session.id);
+    }
+
+    session.resolveExit();
+    this.emit('session-ended', { sessionId: session.id, code, signal });
+  }
+
+  private countActiveChildProcesses(): number {
+    let count = 0;
+    for (const s of this.sessions.values()) {
+      if (processHoldsChild(s.lifecycleState)) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   /**
-   * Start a new Claude Code session using stream-json mode
+   * Ensure a session is running (single-flight: joins an active or starting session,
+   * never spawns duplicate concurrent processes for the same sessionId).
+   */
+  async ensureSessionRunning(projectPath: string, sessionId: string): Promise<string> {
+    const validId = validateSessionId(sessionId);
+    if (!validId) {
+      throw new Error('Invalid sessionId');
+    }
+
+    const inFlight = this.inFlightStarts.get(validId);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const existing = this.sessions.get(validId);
+    if (existing && (existing.lifecycleState === 'running' || existing.lifecycleState === 'starting')) {
+      return validId;
+    }
+    if (existing && existing.lifecycleState === 'interrupting') {
+      await existing.exitPromise;
+    }
+
+    return this.startSession(projectPath, validId);
+  }
+
+  /**
+   * Start a new Claude Code session using stream-json mode.
    */
   async startSession(projectPath: string, resumeSessionId?: string): Promise<string> {
-    // Check concurrent session limit
-    const runningSessions = Array.from(this.sessions.values()).filter(
-      s => s.status === 'running'
-    );
-
-    if (runningSessions.length >= this.maxConcurrentSessions) {
-      throw new Error(`Maximum concurrent sessions (${this.maxConcurrentSessions}) reached`);
+    if (resumeSessionId !== undefined && !validateSessionId(resumeSessionId)) {
+      throw new Error('Invalid resume sessionId');
     }
 
     const sessionId = resumeSessionId || randomUUID();
 
-    // Build command arguments for stream-json mode
-    const args: string[] = [
-      '--print',
-      '--verbose',
-      '--input-format', 'stream-json',
-      '--output-format', 'stream-json',
-      '--include-partial-messages',
-      // Pre-approve common tools to avoid permission prompts in headless mode
-      // This is necessary because settings-based permissions don't work reliably in --print mode
-      '--allowedTools',
-      [
-        // File operations
-        'Read',
-        'Edit',
-        'Write',
-        'Glob',
-        'Grep',
-        'LS',
-        // Bash commands (common patterns)
-        'Bash(npm:*)',
-        'Bash(npx:*)',
-        'Bash(node:*)',
-        'Bash(git:*)',
-        'Bash(cat:*)',
-        'Bash(ls:*)',
-        'Bash(find:*)',
-        'Bash(grep:*)',
-        'Bash(mkdir:*)',
-        'Bash(cp:*)',
-        'Bash(mv:*)',
-        'Bash(rm:*)',
-        'Bash(curl:*)',
-        'Bash(which:*)',
-        'Bash(echo:*)',
-        'Bash(pwd:*)',
-        'Bash(cd:*)',
-        'Bash(chmod:*)',
-        'Bash(test:*)',
-        'Bash(head:*)',
-        'Bash(tail:*)',
-        'Bash(wc:*)',
-        'Bash(sort:*)',
-        'Bash(uniq:*)',
-        'Bash(diff:*)',
-        'Bash(sed:*)',
-        'Bash(awk:*)',
-        'Bash(systemctl:*)',
-        'Bash(journalctl:*)',
-        'Bash(docker:*)',
-        'Bash(pip:*)',
-        'Bash(python:*)',
-        'Bash(python3:*)',
-        'Bash(cargo:*)',
-        'Bash(go:*)',
-        'Bash(make:*)',
-        'Bash(cmake:*)',
-        // Web operations
-        'WebFetch',
-        'WebSearch',
-        // LSP operations
-        'LSP',
-        // Task/Agent operations
-        'Task',
-        // Notebook operations
-        'NotebookEdit',
-        // MCP tools (allow all)
-        'mcp__*',
-      ].join(','),
-    ];
-
-    if (resumeSessionId) {
-      args.push('--resume', resumeSessionId);
-    } else {
-      args.push('--session-id', sessionId);
+    // Join any concurrent start for the same sessionId
+    const existingStart = this.inFlightStarts.get(sessionId);
+    if (existingStart) {
+      return existingStart;
     }
 
-    console.log(`[ProcessManager] Starting session ${sessionId} in ${projectPath}`);
-    console.log(`[ProcessManager] Command: ${this.claudePath} ${args.join(' ')}`);
+    const startPromise = this.doStartSession(projectPath, sessionId, resumeSessionId);
+    this.inFlightStarts.set(sessionId, startPromise);
+    try {
+      return await startPromise;
+    } finally {
+      if (this.inFlightStarts.get(sessionId) === startPromise) {
+        this.inFlightStarts.delete(sessionId);
+      }
+    }
+  }
 
-    // Spawn the Claude CLI process
+  private async doStartSession(
+    rawProjectPath: string,
+    sessionId: string,
+    resumeSessionId?: string
+  ): Promise<string> {
+    // Wait for any interrupting previous generation to finish exiting before reusing sessionId
+    const existing = this.sessions.get(sessionId);
+    if (existing) {
+      if (existing.lifecycleState === 'interrupting') {
+        await existing.exitPromise;
+      } else if (processHoldsChild(existing.lifecycleState)) {
+        throw new Error(`Session ${sessionId} is already active`);
+      }
+    }
+
+    // Enforce concurrent active process cap (including starting & interrupting children)
+    if (this.countActiveChildProcesses() >= this.maxConcurrentSessions) {
+      throw new Error(`Maximum concurrent sessions (${this.maxConcurrentSessions}) reached`);
+    }
+
+    // Validate project directory (against pathJail when configured)
+    let resolvedProjectPath = rawProjectPath;
+    if (this.pathJail) {
+      resolvedProjectPath = await this.pathJail.resolveExistingPath(rawProjectPath, 'start');
+    }
+    const dirInfo = await stat(resolvedProjectPath);
+    if (!dirInfo.isDirectory()) {
+      throw new Error('Project path must be an existing directory');
+    }
+
+    // Validate argv strictly (prevents flag injection)
+    const args = buildClaudeArgs(sessionId, resumeSessionId);
+
+    // Transition idle -> starting
+    const startingState = transitionProcess('idle', 'spawn');
+    if (!startingState) {
+      throw new Error('Invalid process lifecycle transition on spawn');
+    }
+
+    const generation = ++this.nextGeneration;
+    let resolveExit!: () => void;
+    const exitPromise = new Promise<void>((resolve) => {
+      resolveExit = resolve;
+    });
+
     const childProc = spawn(this.claudePath, args, {
-      cwd: projectPath,
-      env: {
-        ...globalThis.process.env,
-        FORCE_COLOR: '0',
-        TERM: 'dumb',
-      },
+      cwd: resolvedProjectPath,
+      env: buildSanitizedChildEnv(process.env),
       stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
     });
 
     const session: ClaudeSession = {
       id: sessionId,
-      projectPath,
+      generation,
+      projectPath: resolvedProjectPath,
       process: childProc,
-      status: 'running',
+      lifecycleState: startingState,
+      status: processStateToSessionStatus(startingState),
       createdAt: new Date(),
       lastActivity: new Date(),
+      finalized: false,
+      exitPromise,
+      resolveExit,
     };
 
     this.sessions.set(sessionId, session);
 
-    // Buffer for handling partial JSON lines
-    let stdoutBuffer = '';
-    let stderrBuffer = '';
+    // Prevent unhandled EPIPE on stdin write races
+    childProc.stdin?.on('error', () => {
+      // Child closed stdin concurrently; close handler will finalize lifecycle
+    });
 
-    // Handle stdout - parse JSON events
+    // Transition starting -> running once child process is spawned (has PID) or on 'spawn' event
+    const promoteToRunning = () => {
+      if (session.lifecycleState === 'starting') {
+        const next = transitionProcess(session.lifecycleState, 'spawn_ok');
+        if (next) {
+          this.setLifecycleState(session, next);
+        }
+      }
+    };
+    if (childProc.pid !== undefined) {
+      promoteToRunning();
+    } else {
+      childProc.once('spawn', promoteToRunning);
+    }
+
+    const stdoutBuffer = new BoundedLineBuffer(this.maxStdoutLineBytes);
+    const stderrBuffer = new BoundedLineBuffer(this.maxStderrLineBytes);
+
     childProc.stdout?.on('data', (data: Buffer) => {
-      stdoutBuffer += data.toString();
+      if (session.finalized) return;
+      promoteToRunning();
       session.lastActivity = new Date();
 
-      // Process complete JSON lines
-      const lines = stdoutBuffer.split('\n');
-      stdoutBuffer = lines.pop() || '';  // Keep incomplete line in buffer
-
+      const lines = stdoutBuffer.push(data);
       for (const line of lines) {
         if (!line.trim()) continue;
-
-        try {
-          const event = JSON.parse(line) as ClaudeEvent;
-          this.handleClaudeEvent(sessionId, event);
-        } catch (e) {
-          // Not valid JSON, emit as raw text
-          console.log(`[ProcessManager] Non-JSON output: ${line.slice(0, 100)}`);
-          this.emit('output', {
-            sessionId,
-            content: line,
-            stream: true,
-          });
-        }
+        this.handleRawStdoutLine(sessionId, line, true);
       }
     });
 
-    // Handle stderr
     childProc.stderr?.on('data', (data: Buffer) => {
-      stderrBuffer += data.toString();
+      if (session.finalized) return;
       session.lastActivity = new Date();
-
-      const lines = stderrBuffer.split('\n');
-      stderrBuffer = lines.pop() || '';
-
+      const lines = stderrBuffer.push(data);
       for (const line of lines) {
         if (line.trim()) {
-          console.log(`[ProcessManager] stderr: ${line}`);
+          console.log(`[ProcessManager] stderr (${sessionId}): ${line.slice(0, 200)}`);
         }
       }
     });
 
-    // Handle process exit
     childProc.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
-      console.log(`[ProcessManager] Session ${sessionId} exited (code: ${code}, signal: ${signal})`);
-
-      // Flush remaining buffer
-      if (stdoutBuffer.trim()) {
-        try {
-          const event = JSON.parse(stdoutBuffer) as ClaudeEvent;
-          this.handleClaudeEvent(sessionId, event);
-        } catch {
-          this.emit('output', { sessionId, content: stdoutBuffer, stream: false });
-        }
+      const remaining = stdoutBuffer.flush();
+      if (remaining) {
+        this.handleRawStdoutLine(sessionId, remaining, false);
       }
+      stderrBuffer.flush();
 
-      session.status = code === 0 ? 'idle' : 'error';
-      this.emit('session-ended', { sessionId, code, signal });
-      this.sessions.delete(sessionId);
+      const exitEvent = code === 0 ? 'exit_ok' : 'exit_err';
+      this.finalizeSession(session, exitEvent, code, signal);
     });
 
-    // Handle process errors
     childProc.on('error', (error: Error) => {
-      console.error(`[ProcessManager] Session ${sessionId} error:`, error);
-      session.status = 'error';
+      console.error(`[ProcessManager] Session ${sessionId} error:`, error.message);
       this.emit('error', { sessionId, error: error.message });
+      this.finalizeSession(session, 'spawn_err', null, null);
     });
 
-    this.emit('session-created', { sessionId, projectPath });
-
+    this.emit('session-created', { sessionId, projectPath: resolvedProjectPath });
     return sessionId;
   }
 
-  /**
-   * Handle events from Claude CLI stream-json output
-   */
-  private handleClaudeEvent(sessionId: string, event: ClaudeEvent): void {
-    console.log(`[ProcessManager] Event: ${event.type}/${event.subtype || 'none'}`);
+  private handleRawStdoutLine(sessionId: string, line: string, streamFallback: boolean): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      this.emit('output', {
+        sessionId,
+        content: line,
+        stream: streamFallback,
+      });
+      return;
+    }
 
+    if (!isPlainObject(parsed) || typeof parsed.type !== 'string') {
+      return;
+    }
+    this.handleClaudeEvent(sessionId, parsed);
+  }
+
+  private handleClaudeEvent(sessionId: string, event: Record<string, unknown>): void {
     switch (event.type) {
       case 'system':
-        if (event.subtype === 'init') {
-          console.log(`[ProcessManager] Session initialized: ${event.session_id}`);
-        }
         break;
 
-      case 'assistant':
-        // Assistant message - extract text content
-        const content = this.extractTextContent(event.message?.content || event.content);
+      case 'assistant': {
+        const content = extractMessageContent(event);
         if (content) {
-          this.emit('output', {
-            sessionId,
-            content,
-            stream: true,
-          });
+          this.emit('output', { sessionId, content, stream: true });
         }
         break;
+      }
 
-      case 'result':
-        // Final result
-        const resultContent = this.extractTextContent(event.message?.content || event.content);
+      case 'result': {
+        const resultContent = extractMessageContent(event);
         if (resultContent) {
-          this.emit('output', {
-            sessionId,
-            content: resultContent,
-            stream: false,
-          });
+          this.emit('output', { sessionId, content: resultContent, stream: false });
         }
         break;
+      }
 
-      case 'stream_event':
-        // Handle streaming deltas from Claude API
-        if (event.event) {
-          const evt = event.event;
-          // content_block_delta contains streaming text
-          if (evt.type === 'content_block_delta' && evt.delta?.text) {
-            this.emit('output', {
-              sessionId,
-              content: evt.delta.text,
-              stream: true,
-            });
-          }
-          // content_block_start may contain initial text
-          else if (evt.type === 'content_block_start' && evt.content_block?.text) {
-            this.emit('output', {
-              sessionId,
-              content: evt.content_block.text,
-              stream: true,
-            });
-          }
-          // message_stop indicates end of response
-          else if (evt.type === 'message_stop') {
-            this.emit('output', {
-              sessionId,
-              content: '',
-              stream: false,
-            });
-          }
+      case 'stream_event': {
+        if (!isPlainObject(event.event)) return;
+        const evt = event.event;
+        const evtType = evt.type;
+        if (evtType === 'content_block_delta' && isPlainObject(evt.delta) && typeof evt.delta.text === 'string' && evt.delta.text.length > 0) {
+          this.emit('output', { sessionId, content: evt.delta.text, stream: true });
+        } else if (
+          evtType === 'content_block_start' &&
+          isPlainObject(evt.content_block) &&
+          typeof evt.content_block.text === 'string' &&
+          evt.content_block.text.length > 0
+        ) {
+          this.emit('output', { sessionId, content: evt.content_block.text, stream: true });
+        } else if (evtType === 'message_stop') {
+          this.emit('output', { sessionId, content: '', stream: false });
         }
         break;
+      }
 
       default:
-        // Log but don't emit for unknown event types
-        console.log(`[ProcessManager] Unhandled event type: ${event.type}`);
+        break;
     }
   }
 
   /**
-   * Extract text content from message content (handles string and array formats)
-   */
-  private extractTextContent(content: string | Array<{ type: string; text?: string }> | undefined): string {
-    if (!content) return '';
-
-    if (typeof content === 'string') {
-      return content;
-    }
-
-    if (Array.isArray(content)) {
-      return content
-        .filter(block => block.type === 'text' && block.text)
-        .map(block => block.text)
-        .join('\n');
-    }
-
-    return '';
-  }
-
-  /**
-   * Send input to a running session (using stream-json format)
+   * Send user prompt input to a running session (stream-json stdin).
    */
   sendInput(sessionId: string, content: string): void {
     const session = this.sessions.get(sessionId);
-
     if (!session) {
       throw new Error(`Session ${sessionId} not found`);
     }
 
-    if (session.status !== 'running') {
-      throw new Error(`Session ${sessionId} is not running (status: ${session.status})`);
+    if (!processAcceptsInput(session.lifecycleState)) {
+      throw new Error(
+        `Session ${sessionId} is not accepting input (state: ${session.lifecycleState})`
+      );
     }
 
     if (!session.process.stdin?.writable) {
       throw new Error(`Session ${sessionId} stdin is not writable`);
     }
 
-    // Send as stream-json format
     const message = JSON.stringify({
       type: 'user',
       message: {
         role: 'user',
-        content: content,
+        content,
       },
     });
 
-    console.log(`[ProcessManager] Sending input to ${sessionId}: ${content.slice(0, 50)}...`);
     session.process.stdin.write(message + '\n');
     session.lastActivity = new Date();
   }
 
   /**
-   * Stop a running session
+   * Gracefully interrupt and terminate a session with tracked, generation-guarded
+   * SIGTERM -> SIGKILL escalation.
    */
-  stopSession(sessionId: string): void {
+  stopSession(sessionId: string, immediateSigterm = false): void {
     const session = this.sessions.get(sessionId);
-
     if (!session) {
       throw new Error(`Session ${sessionId} not found`);
     }
 
-    console.log(`[ProcessManager] Stopping session ${sessionId}`);
+    if (isProcessTerminal(session.lifecycleState)) {
+      return;
+    }
 
-    // Try graceful shutdown first
+    const alreadyInterrupting = session.lifecycleState === 'interrupting';
+    if (!alreadyInterrupting) {
+      const next = transitionProcess(session.lifecycleState, 'interrupt');
+      if (!next) {
+        return;
+      }
+      this.setLifecycleState(session, next);
+    }
+
+    // Close stdin cleanly first
     if (session.process.stdin?.writable) {
       session.process.stdin.end();
     }
 
-    // Force kill after timeout
-    setTimeout(() => {
-      if (this.sessions.has(sessionId)) {
-        session.process.kill('SIGTERM');
+    const expectedGen = session.generation;
+    const sendSigterm = () => {
+      const current = this.sessions.get(sessionId);
+      if (
+        !current ||
+        current.generation !== expectedGen ||
+        current.finalized ||
+        current.lifecycleState !== 'interrupting'
+      ) {
+        return;
       }
-    }, 5000);
-
-    setTimeout(() => {
-      if (this.sessions.has(sessionId)) {
-        session.process.kill('SIGKILL');
+      try {
+        current.process.kill('SIGTERM');
+      } catch {
+        // Process already exited
       }
-    }, 10000);
+    };
 
-    session.status = 'stopped';
+    const sendSigkill = () => {
+      const current = this.sessions.get(sessionId);
+      if (
+        !current ||
+        current.generation !== expectedGen ||
+        current.finalized ||
+        current.lifecycleState !== 'interrupting'
+      ) {
+        return;
+      }
+      const escalated = transitionProcess(current.lifecycleState, 'sigkill');
+      if (escalated) {
+        this.setLifecycleState(current, escalated);
+      }
+      try {
+        current.process.kill('SIGKILL');
+      } catch {
+        // Process already exited
+      }
+    };
+
+    this.clearSessionTimers(session);
+
+    if (immediateSigterm) {
+      sendSigterm();
+      session.sigkillTimer = setTimeout(sendSigkill, this.cleanupSigkillMs);
+      session.sigkillTimer.unref();
+    } else {
+      session.sigtermTimer = setTimeout(sendSigterm, this.stopGraceMs);
+      session.sigtermTimer.unref();
+      session.sigkillTimer = setTimeout(sendSigkill, this.sigkillGraceMs);
+      session.sigkillTimer.unref();
+    }
   }
 
-  /**
-   * Get session info
-   */
   getSession(sessionId: string): ClaudeSession | undefined {
     return this.sessions.get(sessionId);
   }
 
-  /**
-   * Get all active sessions
-   */
   getActiveSessions(): ClaudeSession[] {
     return Array.from(this.sessions.values());
   }
 
-  /**
-   * Check if a session is running
-   */
   isRunning(sessionId: string): boolean {
     const session = this.sessions.get(sessionId);
-    return session?.status === 'running';
+    return session !== undefined && processAcceptsInput(session.lifecycleState);
   }
 
   /**
-   * Cleanup all sessions on shutdown
+   * Terminate all active child processes immediately with SIGTERM -> SIGKILL escalation
+   * and await reap before resolving (zero orphans, zero leaked timers).
    */
   async cleanup(): Promise<void> {
-    console.log('[ProcessManager] Cleaning up all sessions...');
+    const active = Array.from(this.sessions.values());
+    if (active.length === 0) {
+      return;
+    }
 
-    const promises = Array.from(this.sessions.keys()).map((sessionId) => {
+    const waitPromises = active.map((session) => {
+      if (!session.finalized) {
+        this.stopSession(session.id, true);
+      }
       return new Promise<void>((resolve) => {
-        const session = this.sessions.get(sessionId);
-        if (!session) {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(fallbackTimer);
           resolve();
-          return;
-        }
+        };
+        const fallbackTimer = setTimeout(() => {
+          try {
+            session.process.kill('SIGKILL');
+          } catch {
+            // Already gone
+          }
+          finish();
+        }, this.cleanupSigkillMs + 1000);
+        fallbackTimer.unref();
 
-        session.process.on('close', () => resolve());
-        this.stopSession(sessionId);
-
-        // Resolve after timeout anyway
-        setTimeout(resolve, 5000);
+        void session.exitPromise.then(finish);
       });
     });
 
-    await Promise.all(promises);
+    await Promise.all(waitPromises);
+    for (const session of this.sessions.values()) {
+      this.clearSessionTimers(session);
+    }
     this.sessions.clear();
-    console.log('[ProcessManager] Cleanup complete');
   }
 }
+
+export type { ParsedClaudeTextBlock };

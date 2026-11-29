@@ -1,11 +1,13 @@
+import type { ProcessLifecycleState } from './state-machines.js';
+
 // ============================================================================
 // WebSocket Message Protocol
 // ============================================================================
 
 // Client → Server messages
 export type ClientMessage =
-  | { type: 'input'; sessionId: string; content: string }
-  | { type: 'start'; projectPath: string; resume?: string }
+  | { type: 'input'; sessionId: string; content: string; idempotencyKey?: string }
+  | { type: 'start'; projectPath: string; resume?: string; idempotencyKey?: string }
   | { type: 'stop'; sessionId: string }
   | { type: 'subscribe'; sessionId: string }
   | { type: 'unsubscribe'; sessionId: string }
@@ -16,7 +18,8 @@ export type ClientMessage =
   | { type: 'write-file'; path: string; content: string }
   | { type: 'list-files'; path: string }
   | { type: 'git-status'; projectPath: string }
-  | { type: 'git-diff'; projectPath: string; file?: string };
+  | { type: 'git-diff'; projectPath: string; file?: string }
+  | { type: 'ping' };
 
 // Server → Client messages
 export type ServerMessage =
@@ -32,6 +35,8 @@ export type ServerMessage =
   | { type: 'file-list'; path: string; files: FileEntry[] }
   | { type: 'git-status-result'; projectPath: string; status: GitStatus }
   | { type: 'git-diff-result'; projectPath: string; file?: string; diff: string }
+  | { type: 'ack'; idempotencyKey: string; sessionId: string; duplicate: boolean }
+  | { type: 'pong' }
   | { type: 'error'; message: string; code?: string }
   | { type: 'connected'; version: string };
 
@@ -40,6 +45,21 @@ export type ServerMessage =
 // ============================================================================
 
 export type SessionStatus = 'running' | 'idle' | 'error' | 'stopped';
+
+export function processStateToSessionStatus(state: ProcessLifecycleState): SessionStatus {
+  switch (state) {
+    case 'idle':
+      return 'idle';
+    case 'starting':
+    case 'running':
+      return 'running';
+    case 'interrupting':
+    case 'exited':
+      return 'stopped';
+    case 'failed':
+      return 'error';
+  }
+}
 
 export interface Session {
   id: string;
@@ -132,12 +152,21 @@ export interface GitStatus {
 }
 
 // ============================================================================
-// Auth Types
+// Auth & Push Types
 // ============================================================================
 
 export interface AuthToken {
   token: string;
   expiresAt: number;
+}
+
+export interface ValidatedPushSubscription {
+  endpoint: string;
+  expirationTime?: number | null;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
 }
 
 // ============================================================================
