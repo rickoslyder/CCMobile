@@ -10,6 +10,7 @@
     "dev": "./scripts/start-dev.sh",
     "build": "turbo run build",
     "start": "./scripts/start-prod.sh",
+    "test": "node scripts/run_tests.mjs",
     "lint": "turbo run lint",
     "clean": "turbo run clean && rm -rf node_modules",
     "install:services": "./scripts/install.sh"
