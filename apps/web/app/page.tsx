@@ -4,6 +4,7 @@ import { useState, useCallback, useMemo, useEffect, useRef, Suspense } from 'rea
 import { useSearchParams } from 'next/navigation';
 import { Menu, Plus, FolderOpen, Settings, Wifi, WifiOff, Loader2, LogOut, GitBranch, FileCode } from 'lucide-react';
 import { useWebSocket, type ConnectionStatus } from '@/hooks/use-websocket';
+import { useOfflineQueue } from '@/hooks/use-offline-queue';
 import { useSettings } from '@/hooks/use-settings';
 import { MessageList } from '@/components/chat/message-list';
 import { MessageInput } from '@/components/chat/message-input';
@@ -25,6 +26,68 @@ import type { Session, Project, ParsedMessage, ServerMessage, ClientMessage, Fil
 const TOKEN_STORAGE_KEY = 'ccm-api-token';
 const LAST_SESSION_KEY = 'ccm-last-session';
 
+interface PendingWaiter<T> {
+  resolve: (value: T) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+class PendingRpcMap<T> {
+  private readonly waiters = new Map<string, PendingWaiter<T>[]>();
+
+  add(
+    key: string,
+    timeoutMs: number,
+    onTimeout: (resolve: (value: T) => void, reject: (err: Error) => void) => void
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const entry: PendingWaiter<T> = {
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          this.removeEntry(key, entry);
+          onTimeout(resolve, reject);
+        }, timeoutMs),
+      };
+      const list = this.waiters.get(key) ?? [];
+      list.push(entry);
+      this.waiters.set(key, list);
+    });
+  }
+
+  resolveNext(key: string, value: T): boolean {
+    const list = this.waiters.get(key);
+    if (!list || list.length === 0) return false;
+    const entry = list.shift();
+    if (list.length === 0) {
+      this.waiters.delete(key);
+    }
+    if (!entry) return false;
+    clearTimeout(entry.timer);
+    entry.resolve(value);
+    return true;
+  }
+
+  rejectAll(reason: string): void {
+    const error = new Error(reason);
+    for (const list of this.waiters.values()) {
+      for (const entry of list) {
+        clearTimeout(entry.timer);
+        entry.reject(error);
+      }
+    }
+    this.waiters.clear();
+  }
+
+  private removeEntry(key: string, target: PendingWaiter<T>): void {
+    const list = this.waiters.get(key);
+    if (!list) return;
+    const idx = list.indexOf(target);
+    if (idx !== -1) list.splice(idx, 1);
+    if (list.length === 0) this.waiters.delete(key);
+  }
+}
+
 function getStoredToken(): string {
   if (typeof window === 'undefined') return '';
   return localStorage.getItem(TOKEN_STORAGE_KEY) || '';
@@ -39,7 +102,6 @@ function setStoredToken(token: string): void {
   }
 }
 
-// Loading fallback component
 function LoadingFallback() {
   return (
     <div className="flex items-center justify-center h-screen bg-background">
@@ -48,7 +110,6 @@ function LoadingFallback() {
   );
 }
 
-// Main page wrapper with Suspense
 export default function HomePage() {
   return (
     <Suspense fallback={<LoadingFallback />}>
@@ -57,18 +118,15 @@ export default function HomePage() {
   );
 }
 
-// Actual page content that uses useSearchParams
 function HomePageContent() {
   const searchParams = useSearchParams();
   const { settings, triggerHaptic } = useSettings();
 
-  // Auth state
   const [token, setToken] = useState<string>('');
   const [showLogin, setShowLogin] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [isInitialized, setIsInitialized] = useState(false);
 
-  // Session state
   const [sessions, setSessions] = useState<Session[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [currentSession, setCurrentSession] = useState<Session | null>(null);
@@ -83,11 +141,10 @@ function HomePageContent() {
   const [error, setError] = useState<string | null>(null);
   const [pendingSessionLoad, setPendingSessionLoad] = useState<string | null>(null);
 
-  // Ref to hold current session for callbacks (avoids stale closure)
   const currentSessionRef = useRef<Session | null>(null);
   const streamingContentRef = useRef('');
+  const errorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Keep refs in sync with state
   useEffect(() => {
     currentSessionRef.current = currentSession;
   }, [currentSession]);
@@ -96,20 +153,55 @@ function HomePageContent() {
     streamingContentRef.current = streamingContent;
   }, [streamingContent]);
 
-  // Ref to hold send function (avoids stale closure in handleMessage)
-  const sendRef = useRef<((msg: ClientMessage) => void) | null>(null);
-
-  // Ref to hold pending message when starting a new session
+  const sendRef = useRef<((msg: ClientMessage) => boolean) | null>(null);
   const pendingMessageRef = useRef<string | null>(null);
 
-  // Refs for file/git operation promises
-  const fileListResolversRef = useRef<Map<string, (files: FileEntry[]) => void>>(new Map());
-  const fileReadResolversRef = useRef<Map<string, (content: string) => void>>(new Map());
-  const fileWriteResolversRef = useRef<Map<string, () => void>>(new Map());
-  const gitStatusResolversRef = useRef<Map<string, (status: GitStatus) => void>>(new Map());
-  const gitDiffResolversRef = useRef<Map<string, (diff: string) => void>>(new Map());
+  const offlineSendAdapter = useCallback(async (msg: ClientMessage): Promise<boolean> => {
+    return Boolean(sendRef.current?.(msg));
+  }, []);
+  const {
+    isOnline,
+    enqueueMessage: enqueueOfflineMessage,
+    syncPendingMessages,
+    cacheSession,
+  } = useOfflineQueue(offlineSendAdapter);
 
-  // Load stored token and check for session in URL on mount
+  const fileListRpcRef = useRef(new PendingRpcMap<FileEntry[]>());
+  const fileReadRpcRef = useRef(new PendingRpcMap<string>());
+  const fileWriteRpcRef = useRef(new PendingRpcMap<void>());
+  const gitStatusRpcRef = useRef(new PendingRpcMap<GitStatus>());
+  const gitDiffRpcRef = useRef(new PendingRpcMap<string>());
+
+  const rejectAllPendingRpcs = useCallback((reason: string) => {
+    fileListRpcRef.current.rejectAll(reason);
+    fileReadRpcRef.current.rejectAll(reason);
+    fileWriteRpcRef.current.rejectAll(reason);
+    gitStatusRpcRef.current.rejectAll(reason);
+    gitDiffRpcRef.current.rejectAll(reason);
+  }, []);
+
+  const showTransientError = useCallback((msg: string) => {
+    setError(msg);
+    if (errorTimerRef.current !== null) {
+      clearTimeout(errorTimerRef.current);
+    }
+    errorTimerRef.current = setTimeout(() => {
+      errorTimerRef.current = null;
+      setError(null);
+    }, 5000);
+  }, []);
+
+  // Clean up all timers and pending RPCs on unmount
+  useEffect(() => {
+    return () => {
+      if (errorTimerRef.current !== null) {
+        clearTimeout(errorTimerRef.current);
+        errorTimerRef.current = null;
+      }
+      rejectAllPendingRpcs('Component unmounted');
+    };
+  }, [rejectAllPendingRpcs]);
+
   useEffect(() => {
     const stored = getStoredToken();
     if (stored) {
@@ -118,11 +210,9 @@ function HomePageContent() {
       setShowLogin(true);
     }
 
-    // Check for session in URL or localStorage (respecting autoResumeSession setting)
     const urlSession = searchParams.get('session');
     const storedSession = localStorage.getItem(LAST_SESSION_KEY);
 
-    // Always load URL session (explicit user intent), but localStorage only if setting enabled
     if (urlSession) {
       setPendingSessionLoad(urlSession);
     } else if (storedSession && settings.autoResumeSession) {
@@ -132,265 +222,234 @@ function HomePageContent() {
     setIsInitialized(true);
   }, [searchParams, settings.autoResumeSession]);
 
-  // Update URL and localStorage when session changes
   useEffect(() => {
     if (currentSession) {
-      // Update URL without navigation
       const url = new URL(window.location.href);
       url.searchParams.set('session', currentSession.id);
       window.history.replaceState({}, '', url.toString());
-      // Save to localStorage
       localStorage.setItem(LAST_SESSION_KEY, currentSession.id);
     }
   }, [currentSession]);
 
-  // Auto-load pending session when sessions list arrives
   useEffect(() => {
     if (pendingSessionLoad && sessions.length > 0 && !currentSession) {
-      const session = sessions.find(s => s.id === pendingSessionLoad);
+      const session = sessions.find((s) => s.id === pendingSessionLoad);
       if (session) {
-        console.log('[App] Auto-loading session from URL/storage:', session.id);
         setCurrentSession(session);
-        setMessages([]); // Clear while loading
+        setMessages([]);
         setIsLoadingMessages(true);
         sendRef.current?.({ type: 'get-session-messages', sessionId: session.id });
         sendRef.current?.({ type: 'subscribe', sessionId: session.id });
         setPendingSessionLoad(null);
       } else {
-        // Session not found, clear pending
-        console.log('[App] Pending session not found:', pendingSessionLoad);
         setPendingSessionLoad(null);
       }
     }
   }, [pendingSessionLoad, sessions, currentSession]);
 
-  // Handle incoming WebSocket messages
-  const handleMessage = useCallback((message: ServerMessage) => {
-    switch (message.type) {
-      case 'connected':
-        console.log('[App] Connected to server, version:', message.version);
-        setAuthError(null);
-        setShowLogin(false);
-        // Request sessions list using ref to avoid stale closure
-        console.log('[App] Requesting sessions and projects...');
-        sendRef.current?.({ type: 'list-sessions' });
-        sendRef.current?.({ type: 'list-projects' });
-        break;
+  const handleMessage = useCallback(
+    (message: ServerMessage) => {
+      switch (message.type) {
+        case 'connected':
+          setAuthError(null);
+          setShowLogin(false);
+          sendRef.current?.({ type: 'list-sessions' });
+          sendRef.current?.({ type: 'list-projects' });
+          void syncPendingMessages();
+          break;
 
-      case 'sessions-list':
-        console.log('[App] Received', message.sessions.length, 'sessions');
-        setSessions(message.sessions);
-        break;
+        case 'sessions-list':
+          setSessions(message.sessions);
+          break;
 
-      case 'projects-list':
-        console.log('[App] Received', message.projects.length, 'projects');
-        setProjects(message.projects);
-        break;
+        case 'projects-list':
+          setProjects(message.projects);
+          break;
 
-      case 'session-messages':
-        console.log('[App] Received', message.messages.length, 'messages for session');
-        // Convert timestamp strings back to Date objects
-        setMessages(message.messages.map(m => ({
-          ...m,
-          timestamp: new Date(m.timestamp),
-        })));
-        setIsLoadingMessages(false);
-        break;
-
-      case 'session-created': {
-        // Check if this is a resume of the current session (don't clear messages)
-        const currentSession = currentSessionRef.current;
-        const isResume = currentSession?.id === message.sessionId;
-
-        if (isResume) {
-          // Just update status, don't clear messages
-          console.log('[App] Session resumed:', message.sessionId);
-        } else {
-          // Truly new session - create and add to list
-          const newSession = {
-            id: message.sessionId,
-            projectId: '',
-            projectPath: message.projectPath,
-            projectName: message.projectPath.split('/').pop() || 'Unknown',
-            lastMessage: '',
-            lastMessageTimestamp: new Date().toISOString(),
-            messageCount: 0,
-            status: 'running' as const,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          };
-          setCurrentSession(newSession);
-          setMessages([]);
-          // Add to sessions list so it appears in drawer
-          setSessions((prev) => [newSession, ...prev.filter(s => s.id !== message.sessionId)]);
-        }
-
-        // Send pending message if there is one
-        const pendingMessage = pendingMessageRef.current;
-        if (pendingMessage) {
-          console.log('[App] Sending pending message to session');
-          sendRef.current?.({ type: 'input', sessionId: message.sessionId, content: pendingMessage });
-          pendingMessageRef.current = null;
-          setIsStreaming(true);
-        }
-        break;
-      }
-
-      case 'output':
-        if (message.stream) {
-          setStreamingContent((prev) => prev + message.content);
-        } else {
-          // Final message - use ref to get current streaming content
-          const currentStreaming = streamingContentRef.current;
-          if (currentStreaming || message.content) {
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: crypto.randomUUID(),
-                role: 'assistant',
-                content: currentStreaming + message.content,
-                timestamp: new Date(),
-              },
-            ]);
-            setStreamingContent('');
+        case 'session-messages': {
+          if (currentSessionRef.current?.id !== message.sessionId) {
+            break;
           }
-          setIsStreaming(false);
+          const normalized = message.messages.map((m) => ({
+            ...m,
+            timestamp: new Date(m.timestamp),
+          }));
+          setMessages(normalized);
+          setIsLoadingMessages(false);
+          void cacheSession(message.sessionId, normalized);
+          break;
         }
-        break;
 
-      case 'session-ended':
-        // Use ref to get current session and streaming content
-        const currSession = currentSessionRef.current;
-        const currStreaming = streamingContentRef.current;
-        if (currSession?.id === message.sessionId) {
-          setIsStreaming(false);
-          // Finalize any streaming content
-          if (currStreaming) {
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: crypto.randomUUID(),
-                role: 'assistant',
-                content: currStreaming,
-                timestamp: new Date(),
-              },
-            ]);
-            setStreamingContent('');
+        case 'session-created': {
+          const curr = currentSessionRef.current;
+          const isResume = curr?.id === message.sessionId;
+
+          if (!isResume) {
+            const newSession: Session = {
+              id: message.sessionId,
+              projectId: '',
+              projectPath: message.projectPath,
+              projectName: message.projectPath.split('/').pop() || 'Unknown',
+              lastMessage: '',
+              lastMessageTimestamp: new Date().toISOString(),
+              messageCount: 0,
+              status: 'running',
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            };
+            setCurrentSession(newSession);
+            setMessages([]);
+            setSessions((prev) => [newSession, ...prev.filter((s) => s.id !== message.sessionId)]);
           }
-        }
-        break;
 
-      case 'file-list': {
-        const resolver = fileListResolversRef.current.get(message.path);
-        if (resolver) {
-          resolver(message.files);
-          fileListResolversRef.current.delete(message.path);
+          const pendingMessage = pendingMessageRef.current;
+          if (pendingMessage) {
+            sendRef.current?.({
+              type: 'input',
+              sessionId: message.sessionId,
+              content: pendingMessage,
+            });
+            pendingMessageRef.current = null;
+            setIsStreaming(true);
+          }
+          break;
         }
-        break;
+
+        case 'output':
+          if (currentSessionRef.current?.id !== message.sessionId) {
+            break;
+          }
+          if (message.stream) {
+            setStreamingContent((prev) => prev + message.content);
+          } else {
+            const currentStreaming = streamingContentRef.current;
+            if (currentStreaming || message.content) {
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: crypto.randomUUID(),
+                  role: 'assistant',
+                  content: currentStreaming + message.content,
+                  timestamp: new Date(),
+                },
+              ]);
+              setStreamingContent('');
+            }
+            setIsStreaming(false);
+          }
+          break;
+
+        case 'session-ended': {
+          const currSession = currentSessionRef.current;
+          const currStreaming = streamingContentRef.current;
+          if (currSession?.id === message.sessionId) {
+            setIsStreaming(false);
+            if (currStreaming) {
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: crypto.randomUUID(),
+                  role: 'assistant',
+                  content: currStreaming,
+                  timestamp: new Date(),
+                },
+              ]);
+              setStreamingContent('');
+            }
+          }
+          break;
+        }
+
+        case 'file-list':
+          fileListRpcRef.current.resolveNext(message.path, message.files);
+          break;
+
+        case 'file-content':
+          fileReadRpcRef.current.resolveNext(message.path, message.content);
+          break;
+
+        case 'file-saved':
+          fileWriteRpcRef.current.resolveNext(message.path, undefined);
+          break;
+
+        case 'git-status-result':
+          gitStatusRpcRef.current.resolveNext(message.projectPath, message.status);
+          break;
+
+        case 'git-diff-result': {
+          const key = message.file ? `${message.projectPath}:${message.file}` : message.projectPath;
+          gitDiffRpcRef.current.resolveNext(key, message.diff);
+          break;
+        }
+
+        case 'error':
+          console.error('[App] Server error:', message.message);
+          if (message.code === 'AUTH_REQUIRED') {
+            setAuthError('Invalid API key. Please try again.');
+            setShowLogin(true);
+            setToken('');
+            setStoredToken('');
+          } else {
+            showTransientError(message.message);
+          }
+          break;
+
+        case 'ack':
+        case 'pong':
+        case 'status':
+          break;
       }
+    },
+    [cacheSession, showTransientError, syncPendingMessages]
+  );
 
-      case 'file-content': {
-        const resolver = fileReadResolversRef.current.get(message.path);
-        if (resolver) {
-          resolver(message.content);
-          fileReadResolversRef.current.delete(message.path);
+  const handleStatusChange = useCallback(
+    (newStatus: ConnectionStatus) => {
+      if (newStatus === 'error' || newStatus === 'disconnected' || newStatus === 'reconnecting') {
+        rejectAllPendingRpcs('WebSocket disconnected');
+        setIsStreaming(false);
+        const currentStreaming = streamingContentRef.current;
+        if (currentStreaming) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: crypto.randomUUID(),
+              role: 'assistant',
+              content: currentStreaming + '\n\n*(Connection lost)*',
+              timestamp: new Date(),
+            },
+          ]);
+          setStreamingContent('');
         }
-        break;
       }
+    },
+    [rejectAllPendingRpcs]
+  );
 
-      case 'file-saved': {
-        const resolver = fileWriteResolversRef.current.get(message.path);
-        if (resolver) {
-          resolver();
-          fileWriteResolversRef.current.delete(message.path);
-        }
-        break;
-      }
-
-      case 'git-status-result': {
-        const resolver = gitStatusResolversRef.current.get(message.projectPath);
-        if (resolver) {
-          resolver(message.status);
-          gitStatusResolversRef.current.delete(message.projectPath);
-        }
-        break;
-      }
-
-      case 'git-diff-result': {
-        // Build key the same way we stored it
-        const key = message.file ? `${message.projectPath}:${message.file}` : message.projectPath;
-        const resolver = gitDiffResolversRef.current.get(key);
-        if (resolver) {
-          resolver(message.diff);
-          gitDiffResolversRef.current.delete(key);
-        }
-        break;
-      }
-
-      case 'error':
-        console.error('[App] Server error:', message.message);
-        if (message.code === 'AUTH_REQUIRED') {
-          setAuthError('Invalid API key. Please try again.');
-          setShowLogin(true);
-          setStoredToken(''); // Clear invalid token
-        } else {
-          // Show error to user and auto-dismiss after 5 seconds
-          setError(message.message);
-          setTimeout(() => setError(null), 5000);
-        }
-        break;
-    }
-  }, []); // No dependencies - uses refs instead
-
-  // Handle connection status changes
-  const handleStatusChange = useCallback((newStatus: ConnectionStatus) => {
-    if (newStatus === 'error' || newStatus === 'disconnected') {
-      // Clear streaming state to prevent UI getting stuck
-      setIsStreaming(false);
-      // Finalize any streaming content as a message
-      const currentStreaming = streamingContentRef.current;
-      if (currentStreaming) {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            role: 'assistant',
-            content: currentStreaming + '\n\n*(Connection lost)*',
-            timestamp: new Date(),
-          },
-        ]);
-        setStreamingContent('');
-      }
-    }
-  }, []);
-
-  // WebSocket connection - only connect if we have a token
-  // Use settings override if available, otherwise use env variable
   const wsUrl = settings.wsUrlOverride || process.env.NEXT_PUBLIC_WS_URL;
   const { status, send, isConnected, disconnect } = useWebSocket({
     url: wsUrl,
-    token: token,
+    token,
     onMessage: handleMessage,
     onStatusChange: handleStatusChange,
-    // Don't auto-connect if no token
     maxReconnectAttempts: token ? 10 : 0,
   });
 
-  // Keep sendRef in sync with send function
   useEffect(() => {
     sendRef.current = send;
   }, [send]);
 
-  // Handle login
+  const defaultProjectPath = projects[0]?.path || '/root';
+
   const handleLogin = useCallback((newToken: string) => {
     setToken(newToken);
     setStoredToken(newToken);
     setAuthError(null);
   }, []);
 
-  // Handle logout
   const handleLogout = useCallback(() => {
     disconnect();
+    rejectAllPendingRpcs('Logged out');
     setToken('');
     setStoredToken('');
     setShowLogin(true);
@@ -398,139 +457,132 @@ function HomePageContent() {
     setProjects([]);
     setCurrentSession(null);
     setMessages([]);
-  }, [disconnect]);
+  }, [disconnect, rejectAllPendingRpcs]);
 
-  // Start a new session
-  const startNewSession = useCallback((projectPath: string) => {
-    send({ type: 'start', projectPath });
-    setDrawerOpen(false);
-  }, [send]);
+  const startNewSession = useCallback(
+    (projectPath: string) => {
+      if (currentSessionRef.current) {
+        send({ type: 'unsubscribe', sessionId: currentSessionRef.current.id });
+      }
+      setStreamingContent('');
+      setIsStreaming(false);
+      send({ type: 'start', projectPath });
+      setDrawerOpen(false);
+    },
+    [send]
+  );
 
-  // Resume an existing session
-  const resumeSession = useCallback((session: Session) => {
-    setCurrentSession(session);
-    setMessages([]); // Clear messages while loading
-    setIsLoadingMessages(true);
-    // Request historical messages for this session
-    send({ type: 'get-session-messages', sessionId: session.id });
-    // Subscribe to future updates for this session
-    send({ type: 'subscribe', sessionId: session.id });
-    setDrawerOpen(false);
-  }, [send]);
+  const resumeSession = useCallback(
+    (session: Session) => {
+      const prevSession = currentSessionRef.current;
+      if (prevSession && prevSession.id !== session.id) {
+        send({ type: 'unsubscribe', sessionId: prevSession.id });
+      }
+      setCurrentSession(session);
+      setStreamingContent('');
+      setIsStreaming(false);
+      setMessages([]);
+      setIsLoadingMessages(true);
+      send({ type: 'get-session-messages', sessionId: session.id });
+      send({ type: 'subscribe', sessionId: session.id });
+      setDrawerOpen(false);
+    },
+    [send]
+  );
 
-  // Send a message
-  const handleSendMessage = useCallback((content: string) => {
-    // Add user message to list
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: crypto.randomUUID(),
-        role: 'user',
-        content,
-        timestamp: new Date(),
-      },
-    ]);
+  const handleSendMessage = useCallback(
+    (content: string) => {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'user',
+          content,
+          timestamp: new Date(),
+        },
+      ]);
 
-    if (!currentSession) {
-      // Store the message to send after session is created
-      pendingMessageRef.current = content;
-      // Start a new session with a default path
-      send({ type: 'start', projectPath: '/root' });
-    } else {
-      // Send to server immediately
-      send({ type: 'input', sessionId: currentSession.id, content });
-      setIsStreaming(true);
-    }
-  }, [currentSession, send]);
+      if (!currentSession) {
+        pendingMessageRef.current = content;
+        send({ type: 'start', projectPath: defaultProjectPath });
+      } else if (!isOnline) {
+        void enqueueOfflineMessage({ type: 'input', sessionId: currentSession.id, content });
+      } else {
+        send({ type: 'input', sessionId: currentSession.id, content });
+        setIsStreaming(true);
+      }
+    },
+    [currentSession, defaultProjectPath, enqueueOfflineMessage, isOnline, send]
+  );
 
-  // File browser handlers
-  const handleListFiles = useCallback(async (path: string): Promise<FileEntry[]> => {
-    return new Promise((resolve) => {
-      fileListResolversRef.current.set(path, resolve);
+  const handleListFiles = useCallback(
+    async (path: string): Promise<FileEntry[]> => {
+      const promise = fileListRpcRef.current.add(path, 10_000, (resolve) => resolve([]));
       send({ type: 'list-files', path });
-      // Timeout after 10s
-      setTimeout(() => {
-        if (fileListResolversRef.current.has(path)) {
-          fileListResolversRef.current.delete(path);
-          resolve([]);
-        }
-      }, 10000);
-    });
-  }, [send]);
+      return promise;
+    },
+    [send]
+  );
 
-  const handleReadFile = useCallback(async (path: string): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      fileReadResolversRef.current.set(path, resolve);
+  const handleReadFile = useCallback(
+    async (path: string): Promise<string> => {
+      const promise = fileReadRpcRef.current.add(path, 10_000, (_resolve, reject) =>
+        reject(new Error('Read timeout'))
+      );
       send({ type: 'read-file', path });
-      // Timeout after 10s
-      setTimeout(() => {
-        if (fileReadResolversRef.current.has(path)) {
-          fileReadResolversRef.current.delete(path);
-          reject(new Error('Read timeout'));
-        }
-      }, 10000);
-    });
-  }, [send]);
+      return promise;
+    },
+    [send]
+  );
 
-  const handleWriteFile = useCallback(async (path: string, content: string): Promise<void> => {
-    return new Promise((resolve, reject) => {
-      fileWriteResolversRef.current.set(path, resolve);
+  const handleWriteFile = useCallback(
+    async (path: string, content: string): Promise<void> => {
+      const promise = fileWriteRpcRef.current.add(path, 10_000, (_resolve, reject) =>
+        reject(new Error('Write timeout'))
+      );
       send({ type: 'write-file', path, content });
-      // Timeout after 10s
-      setTimeout(() => {
-        if (fileWriteResolversRef.current.has(path)) {
-          fileWriteResolversRef.current.delete(path);
-          reject(new Error('Write timeout'));
-        }
-      }, 10000);
-    });
-  }, [send]);
+      return promise;
+    },
+    [send]
+  );
 
-  // Git status handlers
-  const handleGetGitStatus = useCallback(async (path: string): Promise<GitStatus> => {
-    return new Promise((resolve) => {
-      gitStatusResolversRef.current.set(path, resolve);
+  const handleGetGitStatus = useCallback(
+    async (path: string): Promise<GitStatus> => {
+      const promise = gitStatusRpcRef.current.add(path, 10_000, (resolve) =>
+        resolve({
+          current: null,
+          tracking: null,
+          ahead: 0,
+          behind: 0,
+          staged: [],
+          modified: [],
+          deleted: [],
+          untracked: [],
+          conflicted: [],
+        })
+      );
       send({ type: 'git-status', projectPath: path });
-      // Timeout after 10s
-      setTimeout(() => {
-        if (gitStatusResolversRef.current.has(path)) {
-          gitStatusResolversRef.current.delete(path);
-          resolve({
-            current: null,
-            tracking: null,
-            ahead: 0,
-            behind: 0,
-            staged: [],
-            modified: [],
-            deleted: [],
-            untracked: [],
-            conflicted: [],
-          });
-        }
-      }, 10000);
-    });
-  }, [send]);
+      return promise;
+    },
+    [send]
+  );
 
-  const handleGetGitDiff = useCallback(async (path: string, file?: string): Promise<string> => {
-    return new Promise((resolve) => {
+  const handleGetGitDiff = useCallback(
+    async (path: string, file?: string): Promise<string> => {
       const key = file ? `${path}:${file}` : path;
-      gitDiffResolversRef.current.set(key, resolve);
+      const promise = gitDiffRpcRef.current.add(key, 10_000, (resolve) => resolve(''));
       send({ type: 'git-diff', projectPath: path, file });
-      // Timeout after 10s
-      setTimeout(() => {
-        if (gitDiffResolversRef.current.has(key)) {
-          gitDiffResolversRef.current.delete(key);
-          resolve('');
-        }
-      }, 10000);
-    });
-  }, [send]);
+      return promise;
+    },
+    [send]
+  );
 
-  // Connection status indicator
   const StatusIndicator = useMemo(() => {
     const statusConfig: Record<ConnectionStatus, { icon: React.ReactNode; color: string; label: string }> = {
       connected: { icon: <Wifi className="h-4 w-4" />, color: 'text-green-500', label: 'Connected' },
       connecting: { icon: <Loader2 className="h-4 w-4 animate-spin" />, color: 'text-yellow-500', label: 'Connecting' },
+      authenticating: { icon: <Loader2 className="h-4 w-4 animate-spin" />, color: 'text-yellow-500', label: 'Authenticating' },
+      reconnecting: { icon: <Loader2 className="h-4 w-4 animate-spin" />, color: 'text-orange-500', label: 'Reconnecting' },
       disconnected: { icon: <WifiOff className="h-4 w-4" />, color: 'text-red-500', label: 'Disconnected' },
       error: { icon: <WifiOff className="h-4 w-4" />, color: 'text-red-500', label: 'Error' },
     };
@@ -543,7 +595,6 @@ function HomePageContent() {
     );
   }, [status]);
 
-  // Show loading while initializing
   if (!isInitialized) {
     return (
       <div className="flex items-center justify-center h-screen bg-background">
@@ -552,32 +603,28 @@ function HomePageContent() {
     );
   }
 
+  const isConnectingLike = status === 'connecting' || status === 'authenticating';
+
   return (
     <div className="flex flex-col h-screen bg-background">
-      {/* Login Dialog */}
       <LoginDialog
         open={showLogin}
         onLogin={handleLogin}
         error={authError}
-        isConnecting={status === 'connecting'}
+        isConnecting={isConnectingLike}
       />
 
-      {/* Error Toast */}
       {error && (
         <div className="fixed top-4 left-4 right-4 z-50 animate-slide-down">
           <div className="bg-destructive text-destructive-foreground px-4 py-3 rounded-lg shadow-lg flex items-center justify-between">
             <span className="text-sm">{error}</span>
-            <button
-              onClick={() => setError(null)}
-              className="ml-4 hover:opacity-70"
-            >
+            <button onClick={() => setError(null)} className="ml-4 hover:opacity-70">
               ✕
             </button>
           </div>
         </div>
       )}
 
-      {/* Header */}
       <header className="flex items-center justify-between px-4 py-3 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">
         <Drawer open={drawerOpen} onOpenChange={setDrawerOpen}>
           <DrawerTrigger asChild>
@@ -590,22 +637,18 @@ function HomePageContent() {
               <DrawerTitle>Sessions</DrawerTitle>
             </DrawerHeader>
             <div className="px-4 pb-8 overflow-y-auto">
-              {/* New Session Button */}
               <Button
                 variant="outline"
                 className="w-full mb-4 justify-start gap-2"
-                onClick={() => startNewSession('/root')}
+                onClick={() => startNewSession(defaultProjectPath)}
               >
                 <Plus className="h-4 w-4" />
                 New Session
               </Button>
 
-              {/* Projects */}
               {projects.length > 0 && (
                 <div className="mb-4">
-                  <h3 className="text-sm font-medium text-muted-foreground mb-2">
-                    Projects
-                  </h3>
+                  <h3 className="text-sm font-medium text-muted-foreground mb-2">Projects</h3>
                   <div className="space-y-1">
                     {projects.map((project) => (
                       <Button
@@ -627,7 +670,6 @@ function HomePageContent() {
                 </div>
               )}
 
-              {/* Recent Sessions */}
               {sessions.length > 0 && (
                 <div>
                   <h3 className="text-sm font-medium text-muted-foreground mb-2">
@@ -645,9 +687,7 @@ function HomePageContent() {
                         onClick={() => resumeSession(session)}
                       >
                         <div className="text-left truncate flex-1">
-                          <div className="font-medium">
-                            {session.projectName}
-                          </div>
+                          <div className="font-medium">{session.projectName}</div>
                           <div className="text-xs text-muted-foreground truncate">
                             {truncate(session.lastMessage, 50)}
                           </div>
@@ -667,7 +707,6 @@ function HomePageContent() {
                 </div>
               )}
 
-              {/* Logout button */}
               <div className="mt-6 pt-4 border-t">
                 <Button
                   variant="ghost"
@@ -682,19 +721,15 @@ function HomePageContent() {
           </DrawerContent>
         </Drawer>
 
-        {/* Title */}
         <div className="flex-1 text-center">
           <h1 className="font-semibold truncate">
             {currentSession?.projectName || 'Claude Code Mobile'}
           </h1>
           {currentSession && (
-            <p className="text-xs text-muted-foreground">
-              {messages.length} messages
-            </p>
+            <p className="text-xs text-muted-foreground">{messages.length} messages</p>
           )}
         </div>
 
-        {/* Status & Tools */}
         <div className="flex items-center gap-1">
           {StatusIndicator}
           <Button
@@ -735,10 +770,8 @@ function HomePageContent() {
         </div>
       </header>
 
-      {/* Settings Drawer */}
       <SettingsDrawer open={settingsOpen} onOpenChange={setSettingsOpen} />
 
-      {/* File Browser Drawer */}
       <FileBrowserDrawer
         open={filesBrowserOpen}
         onOpenChange={setFilesBrowserOpen}
@@ -748,7 +781,6 @@ function HomePageContent() {
         onWriteFile={handleWriteFile}
       />
 
-      {/* Git Status Drawer */}
       <GitStatusDrawer
         open={gitStatusOpen}
         onOpenChange={setGitStatusOpen}
@@ -757,7 +789,6 @@ function HomePageContent() {
         onGetDiff={handleGetGitDiff}
       />
 
-      {/* Messages */}
       <MessageList
         messages={messages}
         isStreaming={isStreaming}
@@ -766,7 +797,6 @@ function HomePageContent() {
         isLoading={isLoadingMessages}
       />
 
-      {/* Input */}
       <MessageInput
         onSend={handleSendMessage}
         disabled={!isConnected}
@@ -775,7 +805,9 @@ function HomePageContent() {
             ? 'Enter API key to connect...'
             : isConnected
               ? 'Ask Claude...'
-              : 'Connecting...'
+              : status === 'reconnecting'
+                ? 'Reconnecting...'
+                : 'Connecting...'
         }
       />
     </div>

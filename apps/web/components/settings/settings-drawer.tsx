@@ -43,8 +43,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { validateWsUrl } from '@claude-code-mobile/shared';
 import {
   useSettings,
+  isTheme,
+  isFontSize,
   type Theme,
   type FontSize,
   getEffectiveTheme,
@@ -61,6 +64,9 @@ const themeIcons: Record<Theme, React.ReactNode> = {
   dark: <Moon className="h-4 w-4" />,
   system: <Monitor className="h-4 w-4" />,
 };
+
+const THEME_OPTIONS: readonly Theme[] = ['light', 'dark', 'system'];
+const FONT_SIZE_OPTIONS: readonly FontSize[] = ['small', 'medium', 'large'];
 
 // Theme labels
 const themeLabels: Record<Theme, string> = {
@@ -147,13 +153,17 @@ export function SettingsDrawer({ open, onOpenChange }: SettingsDrawerProps) {
             >
               <Select
                 value={settings.theme}
-                onValueChange={(value) => updateSetting('theme', value as Theme)}
+                onValueChange={(value) => {
+                  if (isTheme(value)) {
+                    updateSetting('theme', value);
+                  }
+                }}
               >
                 <SelectTrigger className="w-[120px]">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {(['light', 'dark', 'system'] as Theme[]).map((theme) => (
+                  {THEME_OPTIONS.map((theme) => (
                     <SelectItem key={theme} value={theme}>
                       <div className="flex items-center gap-2">
                         {themeIcons[theme]}
@@ -172,13 +182,17 @@ export function SettingsDrawer({ open, onOpenChange }: SettingsDrawerProps) {
             >
               <Select
                 value={settings.fontSize}
-                onValueChange={(value) => updateSetting('fontSize', value as FontSize)}
+                onValueChange={(value) => {
+                  if (isFontSize(value)) {
+                    updateSetting('fontSize', value);
+                  }
+                }}
               >
                 <SelectTrigger className="w-[120px]">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {(['small', 'medium', 'large'] as FontSize[]).map((size) => (
+                  {FONT_SIZE_OPTIONS.map((size) => (
                     <SelectItem key={size} value={size}>
                       {fontSizeLabels[size]}
                     </SelectItem>
@@ -292,11 +306,21 @@ export function SettingsDrawer({ open, onOpenChange }: SettingsDrawerProps) {
                 className="text-muted-foreground"
                 onClick={() => {
                   const newUrl = prompt(
-                    'Enter custom WebSocket URL (leave empty for default):',
+                    'Enter custom WebSocket URL (ws:// or wss://, leave empty for default):',
                     settings.wsUrlOverride || ''
                   );
                   if (newUrl !== null) {
-                    updateSetting('wsUrlOverride', newUrl || null);
+                    const trimmed = newUrl.trim();
+                    if (!trimmed) {
+                      updateSetting('wsUrlOverride', null);
+                    } else {
+                      const validated = validateWsUrl(trimmed);
+                      if (validated.ok) {
+                        updateSetting('wsUrlOverride', validated.value.toString());
+                      } else {
+                        alert(validated.error);
+                      }
+                    }
                   }
                 }}
               >
@@ -351,7 +375,7 @@ export function SettingsDrawer({ open, onOpenChange }: SettingsDrawerProps) {
               <Button
                 variant="link"
                 className="p-0 h-auto text-xs mt-2"
-                onClick={() => window.open('https://github.com', '_blank')}
+                onClick={() => window.open('https://github.com', '_blank', 'noopener,noreferrer')}
               >
                 View on GitHub
                 <ExternalLink className="h-3 w-3 ml-1" />

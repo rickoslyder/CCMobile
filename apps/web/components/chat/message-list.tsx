@@ -5,7 +5,7 @@ import { ChevronDown, ChevronRight, AlertCircle, CheckCircle2 } from 'lucide-rea
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { cn, formatDate } from '@/lib/utils';
-import type { ParsedMessage, ToolUse } from '@claude-code-mobile/shared';
+import { sanitizeMarkdownHref, type ParsedMessage, type ToolUse } from '@claude-code-mobile/shared';
 
 interface MessageListProps {
   messages: ParsedMessage[];
@@ -279,20 +279,26 @@ function MarkdownContent({ content, isUser }: MarkdownContentProps) {
         li: ({ children }) => (
           <li className="ml-2">{children}</li>
         ),
-        // Links
-        a: ({ href, children }) => (
-          <a
-            href={href}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={cn(
-              "underline underline-offset-2",
-              isUser ? "text-primary-foreground/90" : "text-blue-500"
-            )}
-          >
-            {children}
-          </a>
-        ),
+        // Links (sanitized to safe URL schemes only)
+        a: ({ href, children }) => {
+          const safeHref = sanitizeMarkdownHref(href);
+          if (!safeHref) {
+            return <span className="underline underline-offset-2 opacity-80">{children}</span>;
+          }
+          return (
+            <a
+              href={safeHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={cn(
+                "underline underline-offset-2",
+                isUser ? "text-primary-foreground/90" : "text-blue-500"
+              )}
+            >
+              {children}
+            </a>
+          );
+        },
         // Blockquotes
         blockquote: ({ children }) => (
           <blockquote

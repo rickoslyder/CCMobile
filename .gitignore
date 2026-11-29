@@ -49,3 +49,11 @@ apps/web/public/workbox-*.js
 *.local
 *.jpeg
 *.jpg
+
+# Formal verification build/runtime artifacts
+formal/lean/.lake/
+formal/tla/states/
+formal/tla/*.dot
+formal/tla/*_TTrace_*.tla
+formal/tla/*_TTrace_*.bin
+states/

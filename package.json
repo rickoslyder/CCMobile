@@ -10,6 +10,11 @@
     "dev": "./scripts/start-dev.sh",
     "build": "turbo run build",
     "start": "./scripts/start-prod.sh",
+    "test": "node scripts/run_tests.mjs",
+    "typecheck": "tsc --noEmit -p packages/shared/tsconfig.json && tsc --noEmit -p apps/server/tsconfig.json && tsc --noEmit -p apps/web/tsconfig.json && tsc --noEmit -p apps/mobile/tsconfig.json",
+    "verify:ratchets": "node scripts/check_architecture_ratchets.mjs",
+    "verify:lean": "node scripts/export_state_tables.mjs --check && (cd formal/lean && lake build) && node scripts/audit_lean_axioms.mjs",
+    "verify:tla": "python3 scripts/run_tla.py",
     "lint": "turbo run lint",
     "clean": "turbo run clean && rm -rf node_modules",
     "install:services": "./scripts/install.sh"

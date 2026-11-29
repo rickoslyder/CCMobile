@@ -1,29 +1,66 @@
-import { readFile, readdir, stat, access } from 'fs/promises';
-import { join, basename, dirname } from 'path';
-import { homedir } from 'os';
-import { randomUUID } from 'crypto';
-import { EventEmitter } from 'events';
+import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { readFile, readdir, stat } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { homedir } from 'node:os';
 import { watch } from 'chokidar';
-import { glob } from 'glob';
-import { existsSync } from 'fs';
-import type {
-  Session,
-  Project,
-  SessionEntry,
-  ParsedMessage,
-  ContentBlock,
-  CLAUDE_PROJECTS_DIR,
+import {
+  LIMITS,
+  isPlainObject,
+  validateProjectId,
+  validateSessionId,
+  type ParsedMessage,
+  type Project,
+  type Session,
+  type ToolUse,
 } from '@claude-code-mobile/shared';
+import { createPathJail, type PathJail } from './primitives/path-jail.js';
+
+function extractTextFromContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const item of content) {
+    if (isPlainObject(item) && item.type === 'text' && typeof item.text === 'string' && item.text) {
+      parts.push(item.text);
+    }
+  }
+  return parts.join('\n');
+}
+
+function parseToolResultContent(rawContent: unknown): string {
+  if (typeof rawContent === 'string') {
+    return rawContent;
+  }
+  if (Array.isArray(rawContent)) {
+    const parts: string[] = [];
+    for (const item of rawContent) {
+      if (isPlainObject(item) && item.type === 'text' && typeof item.text === 'string') {
+        parts.push(item.text);
+      }
+    }
+    return parts.join('\n');
+  }
+  return '';
+}
 
 export class SessionManager extends EventEmitter {
-  private claudeDir: string;
+  private readonly claudeDir: string;
+  private readonly claudeDirJail: PathJail;
   private watcher: ReturnType<typeof watch> | null = null;
-  private sessionsCache: Map<string, Session> = new Map();
-  private projectsCache: Map<string, Project> = new Map();
+  private sessionsCache = new Map<string, Session>();
+  private projectsCache = new Map<string, Project>();
+  private refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private refreshInFlight: Promise<void> | null = null;
+  private refreshQueued = false;
+  private scanInFlight: Promise<{ projects: Project[]; sessions: Session[] }> | null = null;
+  private watcherStopped = false;
 
   constructor(claudeDir?: string) {
     super();
     this.claudeDir = claudeDir || join(homedir(), '.claude', 'projects');
+    this.claudeDirJail = createPathJail([this.claudeDir]);
   }
 
   /**
@@ -31,228 +68,325 @@ export class SessionManager extends EventEmitter {
    */
   startWatching(): void {
     if (this.watcher) return;
+    this.watcherStopped = false;
 
     this.watcher = watch(this.claudeDir, {
       persistent: true,
       ignoreInitial: true,
       depth: 2,
+      followSymlinks: false,
     });
 
     this.watcher
-      .on('add', (path) => this.handleFileChange('add', path))
-      .on('change', (path) => this.handleFileChange('change', path))
-      .on('unlink', (path) => this.handleFileChange('unlink', path));
-
-    console.log(`[SessionManager] Watching ${this.claudeDir}`);
+      .on('add', (path) => this.scheduleRefresh(path))
+      .on('change', (path) => this.scheduleRefresh(path))
+      .on('unlink', (path) => this.scheduleRefresh(path));
   }
 
   /**
-   * Stop watching for changes
+   * Stop watching for changes, clear debounce timers, and await any in-flight refresh
    */
-  stopWatching(): void {
-    if (this.watcher) {
-      this.watcher.close();
-      this.watcher = null;
+  async stopWatching(): Promise<void> {
+    this.watcherStopped = true;
+    if (this.refreshDebounceTimer) {
+      clearTimeout(this.refreshDebounceTimer);
+      this.refreshDebounceTimer = null;
+    }
+    this.refreshQueued = false;
+
+    const activeWatcher = this.watcher;
+    this.watcher = null;
+    if (activeWatcher) {
+      await activeWatcher.close().catch(() => {});
+    }
+
+    if (this.refreshInFlight) {
+      await this.refreshInFlight.catch(() => {});
     }
   }
 
-  private async handleFileChange(event: string, path: string): Promise<void> {
-    if (!path.endsWith('.jsonl')) return;
+  private scheduleRefresh(filePath: string): void {
+    if (this.watcherStopped || !filePath.endsWith('.jsonl')) return;
+    if (this.refreshDebounceTimer) {
+      clearTimeout(this.refreshDebounceTimer);
+    }
+    this.refreshDebounceTimer = setTimeout(() => {
+      this.refreshDebounceTimer = null;
+      if (this.watcherStopped) return;
+      void this.runCoalescedRefresh();
+    }, 200);
+    this.refreshDebounceTimer.unref();
+  }
 
-    console.log(`[SessionManager] File ${event}: ${path}`);
-
-    // Refresh caches and emit update event
-    await this.refreshCaches();
-    this.emit('sessions-updated', Array.from(this.sessionsCache.values()));
+  private async runCoalescedRefresh(): Promise<void> {
+    if (this.watcherStopped) return;
+    if (this.refreshInFlight) {
+      this.refreshQueued = true;
+      return;
+    }
+    this.refreshInFlight = (async () => {
+      try {
+        await this.scanAll();
+        if (!this.watcherStopped) {
+          this.emit('sessions-updated', Array.from(this.sessionsCache.values()));
+        }
+      } finally {
+        this.refreshInFlight = null;
+        if (this.refreshQueued && !this.watcherStopped) {
+          this.refreshQueued = false;
+          void this.runCoalescedRefresh();
+        }
+      }
+    })();
+    await this.refreshInFlight;
   }
 
   /**
-   * Discover all projects in the Claude directory
+   * Single-pass coalesced discovery of both projects and sessions (eliminates duplicate disk reads
+   * and atomically swaps caches so concurrent readers never observe empty caches).
    */
-  async discoverProjects(): Promise<Project[]> {
+  private scanAll(): Promise<{ projects: Project[]; sessions: Session[] }> {
+    if (this.scanInFlight) {
+      return this.scanInFlight;
+    }
+    const run = this.doScanAll();
+    this.scanInFlight = run;
+    void run.finally(() => {
+      if (this.scanInFlight === run) {
+        this.scanInFlight = null;
+      }
+    });
+    return run;
+  }
+
+  private async doScanAll(): Promise<{ projects: Project[]; sessions: Session[] }> {
     try {
       const entries = await readdir(this.claudeDir, { withFileTypes: true });
       const projects: Project[] = [];
+      const allSessions: Session[] = [];
 
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
+        const validProjectId = validateProjectId(entry.name);
+        if (!validProjectId) continue;
 
-        const projectPath = join(this.claudeDir, entry.name);
-        const sessions = await this.getSessionsForProject(entry.name);
-
+        const sessions = await this.getSessionsForProject(validProjectId);
         if (sessions.length === 0) continue;
 
-        // Decode project path from hash (if possible)
-        const decodedPath = this.decodeProjectPath(entry.name);
-
+        const decodedPath = this.decodeProjectPath(validProjectId);
         projects.push({
-          id: entry.name,
+          id: validProjectId,
           path: decodedPath,
-          name: basename(decodedPath),
+          name: basename(decodedPath) || decodedPath,
           sessionCount: sessions.length,
           lastActivity: sessions[0]?.updatedAt || new Date().toISOString(),
         });
+        allSessions.push(...sessions);
       }
 
-      // Sort by last activity
-      projects.sort((a, b) =>
-        new Date(b.lastActivity).getTime() - new Date(a.lastActivity).getTime()
+      projects.sort(
+        (a, b) => new Date(b.lastActivity).getTime() - new Date(a.lastActivity).getTime()
+      );
+      allSessions.sort(
+        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
       );
 
-      // Update cache
-      this.projectsCache.clear();
-      projects.forEach(p => this.projectsCache.set(p.id, p));
+      // Atomic reference swap (never clears caches in-place during async I/O)
+      const nextProjects = new Map<string, Project>();
+      for (const p of projects) nextProjects.set(p.id, p);
+      const nextSessions = new Map<string, Session>();
+      for (const s of allSessions) nextSessions.set(s.id, s);
 
-      return projects;
-    } catch (error) {
-      console.error('[SessionManager] Error discovering projects:', error);
-      return [];
+      this.projectsCache = nextProjects;
+      this.sessionsCache = nextSessions;
+
+      return { projects, sessions: allSessions };
+    } catch {
+      return { projects: [], sessions: [] };
     }
   }
 
+  async discoverProjects(): Promise<Project[]> {
+    const { projects } = await this.scanAll();
+    return projects;
+  }
+
+  async getAllSessions(): Promise<Session[]> {
+    const { sessions } = await this.scanAll();
+    return sessions;
+  }
+
   /**
-   * Get all sessions for a specific project
+   * Get all sessions for a specific validated projectId (contained inside claudeDir).
    */
   async getSessionsForProject(projectId: string): Promise<Session[]> {
-    const projectPath = join(this.claudeDir, projectId);
-    const sessions: Session[] = [];
+    const validProjectId = validateProjectId(projectId);
+    if (!validProjectId) {
+      return [];
+    }
 
+    let projectPath: string;
     try {
-      const files = await glob('*.jsonl', { cwd: projectPath });
+      projectPath = await this.claudeDirJail.resolveContainedSubpath(
+        this.claudeDir,
+        validProjectId,
+        'list-project-sessions'
+      );
+    } catch {
+      return [];
+    }
 
-      for (const file of files) {
-        const filePath = join(projectPath, file);
-        const session = await this.parseSessionFile(filePath, projectId);
+    const sessions: Session[] = [];
+    try {
+      const entries = await readdir(projectPath, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+        const sessionId = basename(entry.name, '.jsonl');
+        if (!validateSessionId(sessionId)) continue;
+
+        const filePath = await this.claudeDirJail.resolveContainedSubpath(
+          projectPath,
+          entry.name,
+          'read-session-summary'
+        );
+        const session = await this.parseSessionFile(filePath, validProjectId, sessionId);
         if (session) {
           sessions.push(session);
         }
       }
 
-      // Sort by last update
-      sessions.sort((a, b) =>
-        new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      sessions.sort(
+        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
       );
-
       return sessions;
-    } catch (error) {
-      console.error(`[SessionManager] Error getting sessions for ${projectId}:`, error);
+    } catch {
       return [];
     }
   }
 
-  /**
-   * Get all sessions across all projects
-   */
-  async getAllSessions(): Promise<Session[]> {
-    const projects = await this.discoverProjects();
-    const allSessions: Session[] = [];
-
-    for (const project of projects) {
-      const sessions = await this.getSessionsForProject(project.id);
-      allSessions.push(...sessions);
+  private async readBoundedSessionFile(filePath: string): Promise<string | null> {
+    const fileStats = await stat(filePath);
+    if (!fileStats.isFile() || fileStats.size > LIMITS.MAX_SESSION_FILE_BYTES) {
+      return null;
     }
-
-    // Sort by last update
-    allSessions.sort((a, b) =>
-      new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-    );
-
-    // Update cache
-    this.sessionsCache.clear();
-    allSessions.forEach(s => this.sessionsCache.set(s.id, s));
-
-    return allSessions;
+    return readFile(filePath, 'utf-8');
   }
 
-  /**
-   * Parse a JSONL session file
-   */
-  private async parseSessionFile(filePath: string, projectId: string): Promise<Session | null> {
+  private async parseSessionFile(
+    filePath: string,
+    projectId: string,
+    sessionId: string
+  ): Promise<Session | null> {
     try {
+      const fileStats = await stat(filePath);
+      if (!fileStats.isFile() || fileStats.size > LIMITS.MAX_SESSION_FILE_BYTES) {
+        return null;
+      }
+
       const content = await readFile(filePath, 'utf-8');
-      const lines = content.trim().split('\n').filter(line => line.trim());
+      const lines = content.split('\n');
 
-      if (lines.length === 0) return null;
-
-      const entries: SessionEntry[] = [];
+      let entryCount = 0;
       let lastUserMessage = '';
       let lastTimestamp = '';
 
-      for (const line of lines) {
-        try {
-          const entry = JSON.parse(line) as SessionEntry;
-          entries.push(entry);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
 
-          if (entry.type === 'user' && entry.message?.content) {
-            const content = typeof entry.message.content === 'string'
-              ? entry.message.content
-              : this.extractTextFromBlocks(entry.message.content as ContentBlock[]);
-            if (content) {
-              lastUserMessage = content.slice(0, 100);
-              lastTimestamp = entry.timestamp;
+        try {
+          const parsed: unknown = JSON.parse(line);
+          if (!isPlainObject(parsed)) continue;
+          entryCount += 1;
+
+          if (parsed.type === 'user' && isPlainObject(parsed.message)) {
+            const text = extractTextFromContent(parsed.message.content);
+            if (text) {
+              lastUserMessage = text.slice(0, 100);
+              if (typeof parsed.timestamp === 'string') {
+                lastTimestamp = parsed.timestamp;
+              }
             }
           }
         } catch {
-          // Skip invalid lines
+          // Skip invalid JSONL line
         }
       }
 
-      const fileStats = await stat(filePath);
-      const sessionId = basename(filePath, '.jsonl');
-      const decodedPath = this.decodeProjectPath(projectId);
+      if (entryCount === 0) return null;
 
+      const decodedPath = this.decodeProjectPath(projectId);
       return {
         id: sessionId,
         projectId,
         projectPath: decodedPath,
-        projectName: basename(decodedPath),
+        projectName: basename(decodedPath) || decodedPath,
         lastMessage: lastUserMessage || '(empty session)',
         lastMessageTimestamp: lastTimestamp || fileStats.mtime.toISOString(),
-        messageCount: entries.length,
+        messageCount: entryCount,
         status: 'idle',
         createdAt: fileStats.birthtime.toISOString(),
         updatedAt: fileStats.mtime.toISOString(),
       };
-    } catch (error) {
-      console.error(`[SessionManager] Error parsing ${filePath}:`, error);
+    } catch {
       return null;
     }
   }
 
   /**
-   * Get messages from a session
+   * Read and parse messages for a validated (sessionId, projectId) strictly inside claudeDir.
    */
   async getSessionMessages(sessionId: string, projectId: string): Promise<ParsedMessage[]> {
-    const filePath = join(this.claudeDir, projectId, `${sessionId}.jsonl`);
-    const messages: ParsedMessage[] = [];
+    const validSessionId = validateSessionId(sessionId);
+    const validProjectId = validateProjectId(projectId);
+    if (!validSessionId || !validProjectId) {
+      return [];
+    }
 
+    let filePath: string;
     try {
-      const content = await readFile(filePath, 'utf-8');
-      const lines = content.trim().split('\n').filter(line => line.trim());
+      filePath = await this.claudeDirJail.resolveContainedSubpath(
+        this.claudeDir,
+        join(validProjectId, `${validSessionId}.jsonl`),
+        'read-session-messages'
+      );
+    } catch {
+      return [];
+    }
 
-      // First pass: collect all tool results keyed by tool_use_id
+    const messages: ParsedMessage[] = [];
+    try {
+      const content = await this.readBoundedSessionFile(filePath);
+      if (content === null) return [];
+
+      const lines = content
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0);
+
+      const parsedEntries: Record<string, unknown>[] = [];
       const toolResults = new Map<string, { content: string; isError: boolean }>();
 
+      // Pass 1: parse JSONL lines once and collect all tool_result blocks
       for (const line of lines) {
         try {
-          const entry = JSON.parse(line);
-          if (!entry.message?.content || !Array.isArray(entry.message.content)) continue;
+          const parsed: unknown = JSON.parse(line);
+          if (!isPlainObject(parsed)) continue;
+          parsedEntries.push(parsed);
 
-          for (const block of entry.message.content) {
-            if (block.type === 'tool_result' && block.tool_use_id) {
-              // Extract the result content
-              let resultContent = '';
-              if (typeof block.content === 'string') {
-                resultContent = block.content;
-              } else if (Array.isArray(block.content)) {
-                // Content can be an array of text blocks
-                resultContent = block.content
-                  .filter((c: ContentBlock) => c.type === 'text')
-                  .map((c: ContentBlock) => c.text || '')
-                  .join('\n');
-              }
+          if (!isPlainObject(parsed.message) || !Array.isArray(parsed.message.content)) {
+            continue;
+          }
+
+          for (const block of parsed.message.content) {
+            if (
+              isPlainObject(block) &&
+              block.type === 'tool_result' &&
+              typeof block.tool_use_id === 'string' &&
+              block.tool_use_id.length > 0
+            ) {
               toolResults.set(block.tool_use_id, {
-                content: resultContent,
+                content: parseToolResultContent(block.content),
                 isError: block.is_error === true,
               });
             }
@@ -262,189 +396,163 @@ export class SessionManager extends EventEmitter {
         }
       }
 
-      // Second pass: build messages with tool results attached
-      for (const line of lines) {
-        try {
-          const entry = JSON.parse(line);
-
-          // Skip metadata entries
-          if (entry.type === 'file-history-snapshot' || !entry.message) {
-            continue;
-          }
-
-          // Skip meta/init messages
-          if (entry.isMeta) {
-            continue;
-          }
-
-          const blocks = entry.message?.content;
-          const role: 'user' | 'assistant' = entry.type as 'user' | 'assistant';
-          let textContent = '';
-          let toolUses: { id: string; name: string; input: Record<string, unknown>; result?: string; isError?: boolean }[] | undefined;
-
-          if (typeof blocks === 'string') {
-            // Simple text content
-            textContent = blocks;
-          } else if (Array.isArray(blocks)) {
-            const toolResultBlocks = blocks.filter((b: ContentBlock) => b.type === 'tool_result');
-            const toolUseBlocks = blocks.filter((b: ContentBlock) => b.type === 'tool_use');
-            const textBlocks = blocks.filter((b: ContentBlock) => b.type === 'text');
-
-            // Skip entries that are pure tool results (they'll be attached to tool_use messages)
-            if (toolResultBlocks.length > 0 && toolUseBlocks.length === 0 && textBlocks.length === 0) {
-              continue;
-            }
-
-            if (toolUseBlocks.length > 0) {
-              // Assistant using tools - attach results from our map
-              toolUses = toolUseBlocks.map((b: ContentBlock) => {
-                const result = toolResults.get(b.id || '');
-                return {
-                  id: b.id || '',
-                  name: b.name || 'unknown',
-                  input: b.input || {},
-                  result: result?.content,
-                  isError: result?.isError,
-                };
-              });
-            }
-
-            // Get any accompanying text
-            textContent = textBlocks.map((b: ContentBlock) => b.text || '').join('\n');
-          }
-
-          // Skip messages with no content and no tool uses
-          if (!textContent && !toolUses?.length) {
-            continue;
-          }
-
-          messages.push({
-            id: entry.uuid || randomUUID(),
-            role,
-            content: textContent,
-            timestamp: new Date(entry.timestamp),
-            toolUses,
-          });
-        } catch {
-          // Skip invalid lines
+      // Pass 2: assemble messages and attach tool results
+      for (const entry of parsedEntries) {
+        if (entry.type === 'file-history-snapshot' || entry.isMeta === true) {
+          continue;
         }
+        if (
+          entry.type !== 'user' &&
+          entry.type !== 'assistant' &&
+          entry.type !== 'system'
+        ) {
+          continue;
+        }
+        if (!isPlainObject(entry.message)) {
+          continue;
+        }
+
+        const role = entry.type;
+        const blocks = entry.message.content;
+        let textContent = '';
+        let toolUses: ToolUse[] | undefined;
+
+        if (typeof blocks === 'string') {
+          textContent = blocks;
+        } else if (Array.isArray(blocks)) {
+          let hasToolResult = false;
+          const foundToolUses: ToolUse[] = [];
+          const foundTexts: string[] = [];
+
+          for (const block of blocks) {
+            if (!isPlainObject(block)) continue;
+            if (block.type === 'tool_result') {
+              hasToolResult = true;
+            } else if (block.type === 'tool_use') {
+              const id = typeof block.id === 'string' ? block.id : '';
+              const name = typeof block.name === 'string' ? block.name : 'unknown';
+              const input = isPlainObject(block.input) ? block.input : {};
+              const result = toolResults.get(id);
+              foundToolUses.push({
+                id,
+                name,
+                input,
+                ...(result !== undefined ? { result: result.content, isError: result.isError } : {}),
+              });
+            } else if (block.type === 'text' && typeof block.text === 'string') {
+              foundTexts.push(block.text);
+            }
+          }
+
+          if (hasToolResult && foundToolUses.length === 0 && foundTexts.length === 0) {
+            continue;
+          }
+
+          if (foundToolUses.length > 0) {
+            toolUses = foundToolUses;
+          }
+          textContent = foundTexts.join('\n');
+        }
+
+        if (!textContent && !toolUses?.length) {
+          continue;
+        }
+
+        const rawTs = typeof entry.timestamp === 'string' ? new Date(entry.timestamp) : new Date(0);
+        const timestamp = Number.isNaN(rawTs.getTime()) ? new Date(0) : rawTs;
+
+        messages.push({
+          id: typeof entry.uuid === 'string' && entry.uuid.length > 0 ? entry.uuid : randomUUID(),
+          role,
+          content: textContent,
+          timestamp,
+          ...(toolUses !== undefined ? { toolUses } : {}),
+        });
       }
 
       return messages;
-    } catch (error) {
-      console.error(`[SessionManager] Error reading session ${sessionId}:`, error);
+    } catch {
       return [];
     }
   }
 
   /**
-   * Extract text content from content blocks (kept for backward compatibility)
-   */
-  private extractTextFromBlocks(blocks: ContentBlock[]): string {
-    if (!Array.isArray(blocks)) return '';
-
-    return blocks
-      .filter(b => b.type === 'text' && b.text)
-      .map(b => b.text)
-      .join('\n');
-  }
-
-  /**
-   * Try to decode project path from hash
-   * Claude Code uses path encoding where slashes become dashes
-   * e.g., "-root" -> "/root", "-home-user-projects" -> "/home/user/projects"
-   *
-   * The tricky part: folder names may contain dashes too!
-   * "-root-my-project" could be "/root/my/project" or "/root/my-project"
-   * We use a greedy approach: start with all slashes, then try combining segments
-   * until we find a path that exists.
+   * Bounded, memoized path decoder for Claude Code's dash-encoded project directory names.
+   * Caps segment count and probe steps to prevent exponential backtracking DoS.
    */
   private decodeProjectPath(hash: string): string {
-    // Claude Code encodes paths by replacing / with -
     if (hash.startsWith('-')) {
-      // First, try the naive decode (all dashes to slashes)
       const naivePath = hash.replace(/-/g, '/');
-
-      // If it exists, use it
       if (existsSync(naivePath)) {
         return naivePath;
       }
 
-      // Otherwise, try to find a path that exists by combining segments
-      // Split into segments (skip the first empty one from leading /)
       const segments = naivePath.split('/').filter(Boolean);
-
-      // Try combining segments with dashes
-      const path = this.findExistingPath('/', segments);
-      if (path) {
-        return path;
+      if (segments.length > LIMITS.MAX_PATH_DECODE_SEGMENTS) {
+        return naivePath;
       }
 
-      // Fallback to naive decode
-      return naivePath;
+      const state = { steps: 0 };
+      const failedMemo = new Set<string>();
+      const matched = this.findExistingPath('/', segments, 0, state, failedMemo);
+      return matched ?? naivePath;
     }
 
-    // Try base64 as fallback (older versions might use this)
     try {
       const decoded = Buffer.from(hash, 'base64').toString('utf-8');
-      if (decoded.startsWith('/') || decoded.includes(':\\')) {
+      if (!decoded.includes('\0') && (decoded.startsWith('/') || decoded.includes(':\\'))) {
         return decoded;
       }
     } catch {
       // Not base64 encoded
     }
 
-    // Return hash as-is if we can't decode
     return hash;
   }
 
-  /**
-   * Recursively try to find a valid path by combining segments
-   * This handles paths with dashes in folder names
-   */
-  private findExistingPath(basePath: string, remainingSegments: string[]): string | null {
-    if (remainingSegments.length === 0) {
+  private findExistingPath(
+    basePath: string,
+    segments: readonly string[],
+    startIdx: number,
+    state: { steps: number },
+    failedMemo: Set<string>
+  ): string | null {
+    if (startIdx >= segments.length) {
       return existsSync(basePath) ? basePath : null;
     }
+    const memoKey = `${basePath}|${startIdx}`;
+    if (failedMemo.has(memoKey)) {
+      return null;
+    }
 
-    // Try progressively longer combinations of segments joined with dashes
-    for (let i = 1; i <= remainingSegments.length; i++) {
-      const combined = remainingSegments.slice(0, i).join('-');
+    for (let end = startIdx + 1; end <= segments.length; end += 1) {
+      state.steps += 1;
+      if (state.steps > LIMITS.MAX_PATH_DECODE_STEPS) {
+        return null;
+      }
+
+      const combined = segments.slice(startIdx, end).join('-');
       const testPath = join(basePath, combined);
 
       if (existsSync(testPath)) {
-        if (i === remainingSegments.length) {
-          // Used all segments
+        if (end === segments.length) {
           return testPath;
         }
-        // Recurse with remaining segments
-        const result = this.findExistingPath(testPath, remainingSegments.slice(i));
-        if (result) {
-          return result;
+        const nested = this.findExistingPath(testPath, segments, end, state, failedMemo);
+        if (nested) {
+          return nested;
         }
       }
     }
 
+    failedMemo.add(memoKey);
     return null;
   }
 
-  /**
-   * Refresh all caches
-   */
-  private async refreshCaches(): Promise<void> {
-    await this.getAllSessions();
-  }
-
-  /**
-   * Get cached session by ID
-   */
   getCachedSession(sessionId: string): Session | undefined {
     return this.sessionsCache.get(sessionId);
   }
 
-  /**
-   * Get cached project by ID
-   */
   getCachedProject(projectId: string): Project | undefined {
     return this.projectsCache.get(projectId);
   }
