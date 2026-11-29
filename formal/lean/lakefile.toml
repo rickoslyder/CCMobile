@@ -1,0 +1,5 @@
+name = "ccmobile-tables"
+defaultTargets = ["CcmobileTables"]
+
+[[lean_lib]]
+name = "CcmobileTables"
