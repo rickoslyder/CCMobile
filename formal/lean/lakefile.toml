@@ -1,5 +1,10 @@
 name = "ccmobile-tables"
-defaultTargets = ["CcmobileTables"]
+defaultTargets = ["CcmobileTables", "axiom-audit"]
 
 [[lean_lib]]
 name = "CcmobileTables"
+
+[[lean_exe]]
+name = "axiom-audit"
+root = "AxiomAudit"
+supportInterpreter = true

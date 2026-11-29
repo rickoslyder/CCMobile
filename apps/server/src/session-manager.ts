@@ -54,6 +54,8 @@ export class SessionManager extends EventEmitter {
   private refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private refreshInFlight: Promise<void> | null = null;
   private refreshQueued = false;
+  private scanInFlight: Promise<{ projects: Project[]; sessions: Session[] }> | null = null;
+  private watcherStopped = false;
 
   constructor(claudeDir?: string) {
     super();
@@ -66,11 +68,13 @@ export class SessionManager extends EventEmitter {
    */
   startWatching(): void {
     if (this.watcher) return;
+    this.watcherStopped = false;
 
     this.watcher = watch(this.claudeDir, {
       persistent: true,
       ignoreInitial: true,
       depth: 2,
+      followSymlinks: false,
     });
 
     this.watcher
@@ -80,9 +84,10 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
-   * Stop watching for changes and clear debounce timers
+   * Stop watching for changes, clear debounce timers, and await any in-flight refresh
    */
   async stopWatching(): Promise<void> {
+    this.watcherStopped = true;
     if (this.refreshDebounceTimer) {
       clearTimeout(this.refreshDebounceTimer);
       this.refreshDebounceTimer = null;
@@ -94,21 +99,27 @@ export class SessionManager extends EventEmitter {
     if (activeWatcher) {
       await activeWatcher.close().catch(() => {});
     }
+
+    if (this.refreshInFlight) {
+      await this.refreshInFlight.catch(() => {});
+    }
   }
 
   private scheduleRefresh(filePath: string): void {
-    if (!filePath.endsWith('.jsonl')) return;
+    if (this.watcherStopped || !filePath.endsWith('.jsonl')) return;
     if (this.refreshDebounceTimer) {
       clearTimeout(this.refreshDebounceTimer);
     }
     this.refreshDebounceTimer = setTimeout(() => {
       this.refreshDebounceTimer = null;
+      if (this.watcherStopped) return;
       void this.runCoalescedRefresh();
     }, 200);
     this.refreshDebounceTimer.unref();
   }
 
   private async runCoalescedRefresh(): Promise<void> {
+    if (this.watcherStopped) return;
     if (this.refreshInFlight) {
       this.refreshQueued = true;
       return;
@@ -116,10 +127,12 @@ export class SessionManager extends EventEmitter {
     this.refreshInFlight = (async () => {
       try {
         await this.scanAll();
-        this.emit('sessions-updated', Array.from(this.sessionsCache.values()));
+        if (!this.watcherStopped) {
+          this.emit('sessions-updated', Array.from(this.sessionsCache.values()));
+        }
       } finally {
         this.refreshInFlight = null;
-        if (this.refreshQueued) {
+        if (this.refreshQueued && !this.watcherStopped) {
           this.refreshQueued = false;
           void this.runCoalescedRefresh();
         }
@@ -129,10 +142,24 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
-   * Single-pass discovery of both projects and sessions (eliminates duplicate disk reads
+   * Single-pass coalesced discovery of both projects and sessions (eliminates duplicate disk reads
    * and atomically swaps caches so concurrent readers never observe empty caches).
    */
-  private async scanAll(): Promise<{ projects: Project[]; sessions: Session[] }> {
+  private scanAll(): Promise<{ projects: Project[]; sessions: Session[] }> {
+    if (this.scanInFlight) {
+      return this.scanInFlight;
+    }
+    const run = this.doScanAll();
+    this.scanInFlight = run;
+    void run.finally(() => {
+      if (this.scanInFlight === run) {
+        this.scanInFlight = null;
+      }
+    });
+    return run;
+  }
+
+  private async doScanAll(): Promise<{ projects: Project[]; sessions: Session[] }> {
     try {
       const entries = await readdir(this.claudeDir, { withFileTypes: true });
       const projects: Project[] = [];

@@ -8,8 +8,9 @@ JAR resolution order:
   3. /usr/local/share/tla/tla2tools-v1.7.4.jar
 
 Verifies exact SHA256 digest before invoking TLC, runs every *_Fixed.cfg
-(expecting exit 0) and every *_Buggy*.cfg (expecting exit 12 or 13 and the
-exact target safety invariant violation name).
+(expecting exit 0 AND 0 dead actions under `-coverage 1`) and every *_Buggy*.cfg
+(expecting exit 12 or 13 and the exact target safety invariant violation name,
+never TypeOK).
 """
 from __future__ import annotations
 
@@ -33,11 +34,15 @@ MODELS = [
     ("ProcessSessionLifecycle.tla", "ProcessSessionLifecycle_BuggyDualSpawn.cfg", False, "NoDualLiveProcesses"),
     ("ProcessSessionLifecycle.tla", "ProcessSessionLifecycle_BuggyStaleTimer.cfg", False, "RunningProcessMatchesLiveOwner"),
     ("ProcessSessionLifecycle.tla", "ProcessSessionLifecycle_BuggyOrphanClose.cfg", False, "NoOrphanProcessWhenClosed"),
+    ("ProcessSessionLifecycle.tla", "ProcessSessionLifecycle_BuggyAsyncSlotRace.cfg", False, "NoDualLiveProcesses"),
+    ("ProcessSessionLifecycle.tla", "ProcessSessionLifecycle_BuggyShutdownStartRace.cfg", False, "NoOrphanProcessWhenClosed"),
     # Spec 2: WsOfflineQueueSync
     ("WsOfflineQueueSync.tla", "WsOfflineQueueSync_Fixed.cfg", True, None),
     ("WsOfflineQueueSync.tla", "WsOfflineQueueSync_BuggyDuplicateExec.cfg", False, "AtMostOnceExecution"),
+    ("WsOfflineQueueSync.tla", "WsOfflineQueueSync_BuggyAsyncIdemRace.cfg", False, "AtMostOnceExecution"),
     ("WsOfflineQueueSync.tla", "WsOfflineQueueSync_BuggyStaleSocket.cfg", False, "LiveAuthedSocketNotCorrupted"),
     ("WsOfflineQueueSync.tla", "WsOfflineQueueSync_BuggyStrandedSending.cfg", False, "NoStrandedSendingWhenDisconnected"),
+    ("WsOfflineQueueSync.tla", "WsOfflineQueueSync_BuggyErrorReplayLeak.cfg", False, "ErroredItemSettledFailed"),
 ]
 
 
@@ -81,6 +86,38 @@ def parse_states(output: str) -> tuple[str, str]:
     return "?", "?"
 
 
+def parse_action_coverage(output: str) -> tuple[list[tuple[str, int, int]], list[str]]:
+    """
+    Parse TLC `-coverage 1` action headers:
+      `<ActionName line X, col Y to line Z, col W of module Mod>: <distinct>:<total>`
+    Returns (all_actions, dead_action_names) where dead means total == 0.
+    """
+    in_cov = False
+    actions: list[tuple[str, int, int]] = []
+    dead: list[str] = []
+    header_re = re.compile(r"^<([A-Za-z0-9_]+)\s+line\s+\d+,\s+col\s+\d+.*?>:\s*(\d+):(\d+)\s*$")
+
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if line.startswith("The coverage statistics"):
+            in_cov = True
+            continue
+        if in_cov and line.startswith("End of statistics."):
+            break
+        if not in_cov:
+            continue
+        m = header_re.match(line)
+        if m:
+            name = m.group(1)
+            distinct_cnt = int(m.group(2))
+            total_cnt = int(m.group(3))
+            actions.append((name, distinct_cnt, total_cnt))
+            if total_cnt == 0:
+                dead.append(name)
+
+    return actions, dead
+
+
 def run_model(jar: Path, spec_file: str, cfg_file: str, expect_pass: bool, expected_inv: str | None) -> bool:
     spec_path = TLA_DIR / spec_file
     cfg_path = TLA_DIR / cfg_file
@@ -102,10 +139,11 @@ def run_model(jar: Path, spec_file: str, cfg_file: str, expect_pass: bool, expec
             "-cleanup",
             "-metadir",
             metadir,
-            "-config",
-            str(cfg_path),
-            str(spec_path),
         ]
+        if expect_pass:
+            cmd.extend(["-coverage", "1"])
+        cmd.extend(["-config", str(cfg_path), str(spec_path)])
+
         proc = subprocess.run(cmd, cwd=str(TLA_DIR), capture_output=True, text=True)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         combined = proc.stdout + "\n" + proc.stderr
@@ -116,8 +154,22 @@ def run_model(jar: Path, spec_file: str, cfg_file: str, expect_pass: bool, expec
                 print(f"[FAIL] {cfg_file}: expected exit 0, got {proc.returncode} ({elapsed_ms}ms)", file=sys.stderr)
                 print(combined, file=sys.stderr)
                 return False
+
+            actions, dead_actions = parse_action_coverage(combined)
+            if not actions:
+                print(f"[FAIL] {cfg_file}: could not parse TLC -coverage 1 action statistics", file=sys.stderr)
+                print(combined, file=sys.stderr)
+                return False
+            if dead_actions:
+                print(
+                    f"[FAIL] {cfg_file}: detected {len(dead_actions)} dead action(s) under -coverage 1: {', '.join(dead_actions)}",
+                    file=sys.stderr,
+                )
+                return False
+
             print(
-                f"[PASS] {cfg_file}: exit=0, states={gen_states} generated / {distinct_states} distinct ({elapsed_ms}ms)"
+                f"[PASS] {cfg_file}: exit=0, states={gen_states} generated / {distinct_states} distinct, "
+                f"coverage={len(actions)}/{len(actions)} live actions (0 dead) ({elapsed_ms}ms)"
             )
             return True
 
@@ -150,7 +202,6 @@ def run_model(jar: Path, spec_file: str, cfg_file: str, expect_pass: bool, expec
         return True
     finally:
         shutil.rmtree(metadir, ignore_errors=True)
-        # Clean up any trace files TLC may write on failure in TLA_DIR
         for trace_file in TLA_DIR.glob("*_TTrace_*"):
             trace_file.unlink(missing_ok=True)
 
@@ -161,6 +212,9 @@ def main() -> int:
     print(f"[run_tla] Using verified tla2tools v1.7.4: {jar}")
 
     all_ok = True
+    fixed_count = sum(1 for _, _, expect_pass, _ in MODELS if expect_pass)
+    buggy_count = len(MODELS) - fixed_count
+
     for spec_file, cfg_file, expect_pass, expected_inv in MODELS:
         ok = run_model(jar, spec_file, cfg_file, expect_pass, expected_inv)
         if not ok:
@@ -170,7 +224,10 @@ def main() -> int:
         print("[run_tla] One or more TLA+ verification checks failed.", file=sys.stderr)
         return 1
 
-    print(f"[run_tla] OK — All {len(MODELS)} TLA+ models verified (2 Fixed passed, 6 Buggy caught exact target invariants).")
+    print(
+        f"[run_tla] OK — All {len(MODELS)} TLA+ models verified "
+        f"({fixed_count} Fixed passed with 0 dead actions, {buggy_count} Buggy caught exact target invariants)."
+    )
     return 0
 
 

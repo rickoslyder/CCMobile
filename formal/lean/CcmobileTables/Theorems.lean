@@ -134,7 +134,66 @@ theorem path_boundary_blocks_all_escape_classes :
     pathBoundaryAllowed .outside = false ∧
     pathBoundaryAllowed .has_nul = false ∧
     pathBoundaryAllowed .relative_input = false ∧
+    pathBoundaryAllowed .unnormalized_segment = false ∧
     pathBoundaryAllowed .symlink_escape = false := by
   decide
+
+-- ============================================================================
+-- 6. Inductive Completeness Proofs (10 Theorems)
+--    Prove exported `all*` lists exhaust 100% of inductive constructors.
+-- ============================================================================
+
+private def decListMem [DecidableEq α] (a : α) : (l : List α) → Decidable (a ∈ l)
+  | [] => isFalse (by simp)
+  | b :: bs =>
+    if h : a = b then
+      isTrue (by simp [h])
+    else
+      match decListMem a bs with
+      | isTrue hmem => isTrue (by simp [hmem])
+      | isFalse hnot => isFalse (by simp [h, hnot])
+
+local instance [DecidableEq α] (a : α) (l : List α) : Decidable (a ∈ l) :=
+  decListMem a l
+
+theorem allProcessStates_complete :
+    ∀ x : ProcessState, x ∈ allProcessStates := by
+  intro x; cases x <;> decide
+
+theorem allProcessEvents_complete :
+    ∀ x : ProcessEvent, x ∈ allProcessEvents := by
+  intro x; cases x <;> decide
+
+theorem allSessionStates_complete :
+    ∀ x : SessionState, x ∈ allSessionStates := by
+  intro x; cases x <;> decide
+
+theorem allSessionEvents_complete :
+    ∀ x : SessionEvent, x ∈ allSessionEvents := by
+  intro x; cases x <;> decide
+
+theorem allWsStates_complete :
+    ∀ x : WsState, x ∈ allWsStates := by
+  intro x; cases x <;> decide
+
+theorem allWsEvents_complete :
+    ∀ x : WsEvent, x ∈ allWsEvents := by
+  intro x; cases x <;> decide
+
+theorem allQueueItemStates_complete :
+    ∀ x : QueueItemState, x ∈ allQueueItemStates := by
+  intro x; cases x <;> decide
+
+theorem allQueueItemEvents_complete :
+    ∀ x : QueueItemEvent, x ∈ allQueueItemEvents := by
+  intro x; cases x <;> decide
+
+theorem allClientMessageTypes_complete :
+    ∀ x : ClientMessageType, x ∈ allClientMessageTypes := by
+  intro x; cases x <;> decide
+
+theorem allPathBoundaryClasses_complete :
+    ∀ x : PathBoundaryClass, x ∈ allPathBoundaryClasses := by
+  intro x; cases x <;> decide
 
 end CcmobileTables

@@ -19,6 +19,8 @@ import {
   BoundedLineBuffer,
   buildClaudeArgs,
   buildSanitizedChildEnv,
+  destroyChildStdio,
+  killProcessTree,
 } from './primitives/subprocess.js';
 
 export interface ClaudeSession {
@@ -87,6 +89,8 @@ export class ProcessManager extends EventEmitter {
   private readonly maxStdoutLineBytes: number;
   private readonly maxStderrLineBytes: number;
   private nextGeneration = 0;
+  private reservedSlots = 0;
+  private shuttingDown = false;
 
   constructor(options: ProcessManagerOptions = {}) {
     super();
@@ -165,26 +169,37 @@ export class ProcessManager extends EventEmitter {
       throw new Error('Invalid sessionId');
     }
 
-    const inFlight = this.inFlightStarts.get(validId);
-    if (inFlight) {
-      return inFlight;
-    }
+    while (true) {
+      if (this.shuttingDown) {
+        throw new Error('ProcessManager is shutting down');
+      }
 
-    const existing = this.sessions.get(validId);
-    if (existing && (existing.lifecycleState === 'running' || existing.lifecycleState === 'starting')) {
-      return validId;
-    }
-    if (existing && existing.lifecycleState === 'interrupting') {
-      await existing.exitPromise;
-    }
+      const inFlight = this.inFlightStarts.get(validId);
+      if (inFlight) {
+        return inFlight;
+      }
 
-    return this.startSession(projectPath, validId);
+      const existing = this.sessions.get(validId);
+      if (existing && (existing.lifecycleState === 'running' || existing.lifecycleState === 'starting')) {
+        return validId;
+      }
+      if (existing && existing.lifecycleState === 'interrupting') {
+        await existing.exitPromise;
+        continue;
+      }
+
+      return this.startSession(projectPath, validId);
+    }
   }
 
   /**
    * Start a new Claude Code session using stream-json mode.
    */
   async startSession(projectPath: string, resumeSessionId?: string): Promise<string> {
+    if (this.shuttingDown) {
+      throw new Error('ProcessManager is shutting down');
+    }
+
     if (resumeSessionId !== undefined && !validateSessionId(resumeSessionId)) {
       throw new Error('Invalid resume sessionId');
     }
@@ -213,6 +228,10 @@ export class ProcessManager extends EventEmitter {
     sessionId: string,
     resumeSessionId?: string
   ): Promise<string> {
+    if (this.shuttingDown) {
+      throw new Error('ProcessManager is shutting down');
+    }
+
     // Wait for any interrupting previous generation to finish exiting before reusing sessionId
     const existing = this.sessions.get(sessionId);
     if (existing) {
@@ -223,124 +242,153 @@ export class ProcessManager extends EventEmitter {
       }
     }
 
-    // Enforce concurrent active process cap (including starting & interrupting children)
-    if (this.countActiveChildProcesses() >= this.maxConcurrentSessions) {
+    if (this.shuttingDown) {
+      throw new Error('ProcessManager is shutting down');
+    }
+
+    // Re-check session map after any exitPromise await
+    const afterWait = this.sessions.get(sessionId);
+    if (afterWait && processHoldsChild(afterWait.lifecycleState)) {
+      throw new Error(`Session ${sessionId} is already active`);
+    }
+
+    // Reserve concurrency slot synchronously BEFORE any async filesystem awaits
+    if (this.countActiveChildProcesses() + this.reservedSlots >= this.maxConcurrentSessions) {
       throw new Error(`Maximum concurrent sessions (${this.maxConcurrentSessions}) reached`);
     }
+    this.reservedSlots += 1;
+    let slotReserved = true;
 
-    // Validate project directory (against pathJail when configured)
-    let resolvedProjectPath = rawProjectPath;
-    if (this.pathJail) {
-      resolvedProjectPath = await this.pathJail.resolveExistingPath(rawProjectPath, 'start');
-    }
-    const dirInfo = await stat(resolvedProjectPath);
-    if (!dirInfo.isDirectory()) {
-      throw new Error('Project path must be an existing directory');
-    }
+    try {
+      // Validate project directory (against pathJail when configured)
+      let resolvedProjectPath = rawProjectPath;
+      if (this.pathJail) {
+        resolvedProjectPath = await this.pathJail.resolveExistingPath(rawProjectPath, 'start');
+      }
+      if (this.shuttingDown) {
+        throw new Error('ProcessManager is shutting down');
+      }
 
-    // Validate argv strictly (prevents flag injection)
-    const args = buildClaudeArgs(sessionId, resumeSessionId);
+      const dirInfo = await stat(resolvedProjectPath);
+      if (!dirInfo.isDirectory()) {
+        throw new Error('Project path must be an existing directory');
+      }
+      if (this.shuttingDown) {
+        throw new Error('ProcessManager is shutting down');
+      }
 
-    // Transition idle -> starting
-    const startingState = transitionProcess('idle', 'spawn');
-    if (!startingState) {
-      throw new Error('Invalid process lifecycle transition on spawn');
-    }
+      // Validate argv strictly (prevents flag injection)
+      const args = buildClaudeArgs(sessionId, resumeSessionId);
 
-    const generation = ++this.nextGeneration;
-    let resolveExit!: () => void;
-    const exitPromise = new Promise<void>((resolve) => {
-      resolveExit = resolve;
-    });
+      // Transition idle -> starting
+      const startingState = transitionProcess('idle', 'spawn');
+      if (!startingState) {
+        throw new Error('Invalid process lifecycle transition on spawn');
+      }
 
-    const childProc = spawn(this.claudePath, args, {
-      cwd: resolvedProjectPath,
-      env: buildSanitizedChildEnv(process.env),
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: false,
-    });
+      const generation = ++this.nextGeneration;
+      let resolveExit!: () => void;
+      const exitPromise = new Promise<void>((resolve) => {
+        resolveExit = resolve;
+      });
 
-    const session: ClaudeSession = {
-      id: sessionId,
-      generation,
-      projectPath: resolvedProjectPath,
-      process: childProc,
-      lifecycleState: startingState,
-      status: processStateToSessionStatus(startingState),
-      createdAt: new Date(),
-      lastActivity: new Date(),
-      finalized: false,
-      exitPromise,
-      resolveExit,
-    };
+      const childProc = spawn(this.claudePath, args, {
+        cwd: resolvedProjectPath,
+        env: buildSanitizedChildEnv(process.env),
+        stdio: ['pipe', 'pipe', 'pipe'],
+        shell: false,
+        detached: process.platform !== 'win32',
+      });
 
-    this.sessions.set(sessionId, session);
+      const session: ClaudeSession = {
+        id: sessionId,
+        generation,
+        projectPath: resolvedProjectPath,
+        process: childProc,
+        lifecycleState: startingState,
+        status: processStateToSessionStatus(startingState),
+        createdAt: new Date(),
+        lastActivity: new Date(),
+        finalized: false,
+        exitPromise,
+        resolveExit,
+      };
 
-    // Prevent unhandled EPIPE on stdin write races
-    childProc.stdin?.on('error', () => {
-      // Child closed stdin concurrently; close handler will finalize lifecycle
-    });
+      // Atomically transfer slot from reservedSlots to sessions map
+      this.sessions.set(sessionId, session);
+      this.reservedSlots -= 1;
+      slotReserved = false;
 
-    // Transition starting -> running once child process is spawned (has PID) or on 'spawn' event
-    const promoteToRunning = () => {
-      if (session.lifecycleState === 'starting') {
-        const next = transitionProcess(session.lifecycleState, 'spawn_ok');
-        if (next) {
-          this.setLifecycleState(session, next);
+      // Prevent unhandled EPIPE on stdin write races
+      childProc.stdin?.on('error', () => {
+        // Child closed stdin concurrently; close handler will finalize lifecycle
+      });
+
+      // Transition starting -> running once child process is spawned (has PID) or on 'spawn' event
+      const promoteToRunning = () => {
+        if (session.lifecycleState === 'starting') {
+          const next = transitionProcess(session.lifecycleState, 'spawn_ok');
+          if (next) {
+            this.setLifecycleState(session, next);
+          }
         }
+      };
+      if (childProc.pid !== undefined) {
+        promoteToRunning();
+      } else {
+        childProc.once('spawn', promoteToRunning);
       }
-    };
-    if (childProc.pid !== undefined) {
-      promoteToRunning();
-    } else {
-      childProc.once('spawn', promoteToRunning);
-    }
 
-    const stdoutBuffer = new BoundedLineBuffer(this.maxStdoutLineBytes);
-    const stderrBuffer = new BoundedLineBuffer(this.maxStderrLineBytes);
+      const stdoutBuffer = new BoundedLineBuffer(this.maxStdoutLineBytes);
+      const stderrBuffer = new BoundedLineBuffer(this.maxStderrLineBytes);
 
-    childProc.stdout?.on('data', (data: Buffer) => {
-      if (session.finalized) return;
-      promoteToRunning();
-      session.lastActivity = new Date();
+      childProc.stdout?.on('data', (data: Buffer) => {
+        if (session.finalized) return;
+        promoteToRunning();
+        session.lastActivity = new Date();
 
-      const lines = stdoutBuffer.push(data);
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        this.handleRawStdoutLine(sessionId, line, true);
-      }
-    });
-
-    childProc.stderr?.on('data', (data: Buffer) => {
-      if (session.finalized) return;
-      session.lastActivity = new Date();
-      const lines = stderrBuffer.push(data);
-      for (const line of lines) {
-        if (line.trim()) {
-          console.log(`[ProcessManager] stderr (${sessionId}): ${line.slice(0, 200)}`);
+        const lines = stdoutBuffer.push(data);
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          this.handleRawStdoutLine(sessionId, line, true);
         }
+      });
+
+      childProc.stderr?.on('data', (data: Buffer) => {
+        if (session.finalized) return;
+        session.lastActivity = new Date();
+        const lines = stderrBuffer.push(data);
+        for (const line of lines) {
+          if (line.trim()) {
+            console.log(`[ProcessManager] stderr (${sessionId}): ${line.slice(0, 200)}`);
+          }
+        }
+      });
+
+      childProc.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
+        const remaining = stdoutBuffer.flush();
+        if (remaining) {
+          this.handleRawStdoutLine(sessionId, remaining, false);
+        }
+        stderrBuffer.flush();
+
+        const exitEvent = code === 0 ? 'exit_ok' : 'exit_err';
+        this.finalizeSession(session, exitEvent, code, signal);
+      });
+
+      childProc.on('error', (error: Error) => {
+        console.error(`[ProcessManager] Session ${sessionId} error:`, error.message);
+        this.emit('error', { sessionId, error: error.message });
+        this.finalizeSession(session, 'spawn_err', null, null);
+      });
+
+      this.emit('session-created', { sessionId, projectPath: resolvedProjectPath });
+      return sessionId;
+    } finally {
+      if (slotReserved) {
+        this.reservedSlots -= 1;
       }
-    });
-
-    childProc.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
-      const remaining = stdoutBuffer.flush();
-      if (remaining) {
-        this.handleRawStdoutLine(sessionId, remaining, false);
-      }
-      stderrBuffer.flush();
-
-      const exitEvent = code === 0 ? 'exit_ok' : 'exit_err';
-      this.finalizeSession(session, exitEvent, code, signal);
-    });
-
-    childProc.on('error', (error: Error) => {
-      console.error(`[ProcessManager] Session ${sessionId} error:`, error.message);
-      this.emit('error', { sessionId, error: error.message });
-      this.finalizeSession(session, 'spawn_err', null, null);
-    });
-
-    this.emit('session-created', { sessionId, projectPath: resolvedProjectPath });
-    return sessionId;
+    }
   }
 
   private handleRawStdoutLine(sessionId: string, line: string, streamFallback: boolean): void {
@@ -477,11 +525,7 @@ export class ProcessManager extends EventEmitter {
       ) {
         return;
       }
-      try {
-        current.process.kill('SIGTERM');
-      } catch {
-        // Process already exited
-      }
+      killProcessTree(current.process, 'SIGTERM');
     };
 
     const sendSigkill = () => {
@@ -498,11 +542,8 @@ export class ProcessManager extends EventEmitter {
       if (escalated) {
         this.setLifecycleState(current, escalated);
       }
-      try {
-        current.process.kill('SIGKILL');
-      } catch {
-        // Process already exited
-      }
+      killProcessTree(current.process, 'SIGKILL');
+      destroyChildStdio(current.process);
     };
 
     this.clearSessionTimers(session);
@@ -533,42 +574,58 @@ export class ProcessManager extends EventEmitter {
   }
 
   /**
-   * Terminate all active child processes immediately with SIGTERM -> SIGKILL escalation
-   * and await reap before resolving (zero orphans, zero leaked timers).
+   * Terminate all active child processes (and their process groups) immediately with
+   * SIGTERM -> SIGKILL escalation, await any in-flight starts, and await reap before
+   * resolving (zero orphans, zero leaked grandchildren, zero leaked timers).
    */
   async cleanup(): Promise<void> {
-    const active = Array.from(this.sessions.values());
-    if (active.length === 0) {
-      return;
+    this.shuttingDown = true;
+
+    while (this.inFlightStarts.size > 0 || this.sessions.size > 0) {
+      if (this.inFlightStarts.size > 0) {
+        await Promise.allSettled(Array.from(this.inFlightStarts.values()));
+      }
+
+      const active = Array.from(this.sessions.values());
+      if (active.length === 0) {
+        if (this.inFlightStarts.size === 0) {
+          break;
+        }
+        continue;
+      }
+
+      const waitPromises = active.map((session) => {
+        if (!session.finalized) {
+          this.stopSession(session.id, true);
+        }
+        return new Promise<void>((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(fallbackTimer);
+            resolve();
+          };
+          const fallbackTimer = setTimeout(() => {
+            killProcessTree(session.process, 'SIGKILL');
+            destroyChildStdio(session.process);
+            finish();
+          }, this.cleanupSigkillMs + 1000);
+          fallbackTimer.unref();
+
+          void session.exitPromise.then(finish);
+        });
+      });
+
+      await Promise.all(waitPromises);
+      for (const session of active) {
+        this.clearSessionTimers(session);
+        if (this.sessions.get(session.id)?.generation === session.generation) {
+          this.sessions.delete(session.id);
+        }
+      }
     }
 
-    const waitPromises = active.map((session) => {
-      if (!session.finalized) {
-        this.stopSession(session.id, true);
-      }
-      return new Promise<void>((resolve) => {
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(fallbackTimer);
-          resolve();
-        };
-        const fallbackTimer = setTimeout(() => {
-          try {
-            session.process.kill('SIGKILL');
-          } catch {
-            // Already gone
-          }
-          finish();
-        }, this.cleanupSigkillMs + 1000);
-        fallbackTimer.unref();
-
-        void session.exitPromise.then(finish);
-      });
-    });
-
-    await Promise.all(waitPromises);
     for (const session of this.sessions.values()) {
       this.clearSessionTimers(session);
     }

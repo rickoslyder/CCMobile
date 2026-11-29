@@ -7,8 +7,8 @@ export const LIMITS = {
   MAX_WS_PAYLOAD_BYTES: 1024 * 1024,
   /** Maximum file size returned by read-file (2 MiB) */
   MAX_FILE_READ_BYTES: 2 * 1024 * 1024,
-  /** Maximum file size accepted by write-file (2 MiB) */
-  MAX_FILE_WRITE_BYTES: 2 * 1024 * 1024,
+  /** Maximum file size accepted by write-file (768 KiB, strictly <= MAX_WS_PAYLOAD_BYTES with framing headroom) */
+  MAX_FILE_WRITE_BYTES: 768 * 1024,
   /** Maximum JSONL session file size parsed on disk (20 MiB) */
   MAX_SESSION_FILE_BYTES: 20 * 1024 * 1024,
   /** Maximum directory entries returned by list-files */

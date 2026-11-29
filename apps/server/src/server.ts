@@ -1,16 +1,23 @@
 import { createServer, type Server as HttpServer } from 'node:http';
 import { lstat, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
-import simpleGit from 'simple-git';
+import simpleGit, { type SimpleGit } from 'simple-git';
 import {
   LIMITS,
   isMessageAuthorized,
+  isSessionTerminal,
+  messageMutatesState,
+  messageRequiresPathJail,
   parseClientMessage,
+  transitionSession,
+  validateRelativeGitFile,
+  type ClientMessage,
   type FileEntry,
   type GitStatus,
   type ServerMessage,
+  type SessionLifecycleState,
 } from '@claude-code-mobile/shared';
 import { SessionManager } from './session-manager.js';
 import { ProcessManager } from './process-manager.js';
@@ -21,7 +28,11 @@ import {
   type AuthConfig,
 } from './primitives/auth.js';
 import { createPathJail, PathAccessError, type PathJail } from './primitives/path-jail.js';
-import { IdempotencyStore } from './primitives/idempotency.js';
+import {
+  IdempotencyStore,
+  type IdempotencyReservation,
+} from './primitives/idempotency.js';
+import { buildSanitizedGitEnv } from './primitives/subprocess.js';
 
 export interface AppServerOptions {
   port?: number;
@@ -80,16 +91,40 @@ function checkRateLimit(state: ClientState, now: number): boolean {
   return state.rateWindowCount <= LIMITS.MAX_WS_MESSAGES_PER_WINDOW;
 }
 
+export function resolveDefaultAllowedPaths(env: NodeJS.ProcessEnv = process.env): string[] {
+  const rawAllowedPaths = env.ALLOWED_PATHS;
+  if (rawAllowedPaths !== undefined && rawAllowedPaths.trim().length > 0) {
+    const parsed: string[] = [];
+    for (const part of rawAllowedPaths.split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed || !isAbsolute(trimmed) || trimmed.includes('\0')) {
+        throw new Error(`Invalid ALLOWED_PATHS entry: "${trimmed}"`);
+      }
+      parsed.push(trimmed);
+    }
+    if (parsed.length === 0) {
+      throw new Error('Invalid ALLOWED_PATHS configuration: no valid absolute paths provided');
+    }
+    return Array.from(new Set(parsed));
+  }
+
+  const projectsDir = env.PROJECTS_DIR?.trim();
+  if (projectsDir) {
+    if (!isAbsolute(projectsDir) || projectsDir.includes('\0')) {
+      throw new Error(`Invalid PROJECTS_DIR path: "${projectsDir}"`);
+    }
+    return [projectsDir];
+  }
+
+  return [homedir(), '/tmp', '/root'];
+}
+
 export function createAppServer(options: AppServerOptions = {}): AppServerHandle {
   const port = options.port ?? parseInt(process.env.PORT || '8080', 10);
   const host = options.host;
   const authConfig = options.authConfig ?? buildAuthConfig(process.env);
 
-  const defaultAllowedPaths = [
-    homedir(),
-    '/tmp',
-    process.env.PROJECTS_DIR || '/root',
-  ];
+  const defaultAllowedPaths = resolveDefaultAllowedPaths(process.env);
   const pathJail = createPathJail(options.allowedPaths ?? defaultAllowedPaths);
 
   const sessionManager = new SessionManager(options.claudeDir);
@@ -105,6 +140,8 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
 
   const idempotencyStore = new IdempotencyStore();
   const clientStates = new WeakMap<WebSocket, ClientState>();
+  const sessionLifecycle = new Map<string, SessionLifecycleState>();
+  let closed = false;
 
   const server = createServer((req, res) => {
     if (req.url === '/health' && req.method === 'GET') {
@@ -124,6 +161,74 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
     server,
     maxPayload: LIMITS.MAX_WS_PAYLOAD_BYTES,
   });
+
+  function countSessionSubscribers(sessionId: string): number {
+    let count = 0;
+    wss.clients.forEach((client) => {
+      const st = clientStates.get(client);
+      if (st?.authenticated && st.subscribedSessions.has(sessionId)) {
+        count += 1;
+      }
+    });
+    return count;
+  }
+
+  function pruneTerminalSessionLifecycle(): void {
+    if (sessionLifecycle.size <= LIMITS.MAX_IDEMPOTENCY_KEYS) return;
+    for (const [sid, lifecycle] of sessionLifecycle) {
+      if (isSessionTerminal(lifecycle)) {
+        sessionLifecycle.delete(sid);
+      }
+      if (sessionLifecycle.size <= LIMITS.MAX_IDEMPOTENCY_KEYS) break;
+    }
+  }
+
+  function attachSessionSubscriber(
+    state: ClientState,
+    sessionId: string,
+    allowReopen = false
+  ): boolean {
+    if (
+      !state.subscribedSessions.has(sessionId) &&
+      state.subscribedSessions.size >= LIMITS.MAX_SUBSCRIPTIONS_PER_CLIENT
+    ) {
+      return false;
+    }
+
+    const existing = sessionLifecycle.get(sessionId);
+    const baseState: SessionLifecycleState =
+      existing === undefined || (allowReopen && isSessionTerminal(existing))
+        ? 'detached'
+        : existing;
+    const next = transitionSession(baseState, 'attach');
+    if (!next) {
+      throw new Error(`Session ${sessionId} cannot accept subscribers in state ${baseState}`);
+    }
+    sessionLifecycle.set(sessionId, next);
+    state.subscribedSessions.add(sessionId);
+    pruneTerminalSessionLifecycle();
+    return true;
+  }
+
+  function detachSessionSubscriber(state: ClientState, sessionId: string): void {
+    if (!state.subscribedSessions.delete(sessionId)) return;
+    if (countSessionSubscribers(sessionId) === 0) {
+      const current = sessionLifecycle.get(sessionId);
+      if (current) {
+        const next = transitionSession(current, 'detach_last');
+        if (next) {
+          sessionLifecycle.set(sessionId, next);
+        }
+      }
+    }
+  }
+
+  function detachAllForSocket(state: ClientState | undefined): void {
+    if (!state) return;
+    for (const sid of Array.from(state.subscribedSessions)) {
+      detachSessionSubscriber(state, sid);
+    }
+  }
 
   function broadcastToSession(sessionId: string, message: ServerMessage): void {
     wss.clients.forEach((client) => {
@@ -185,14 +290,43 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
     return files;
   }
 
-  async function getGitStatusSafe(rawProjectPath: string): Promise<{ path: string; status: GitStatus }> {
-    const canonicalProjectPath = await pathJail.resolveExistingPath(rawProjectPath, 'git-status');
+  async function createSafeGit(
+    canonicalProjectPath: string,
+    operation: 'git-status' | 'git-diff'
+  ): Promise<SimpleGit> {
     const dirInfo = await stat(canonicalProjectPath);
     if (!dirInfo.isDirectory()) {
       throw new PathAccessError('Project path must be a directory', 'INVALID_PATH');
     }
 
-    const git = simpleGit({ baseDir: canonicalProjectPath });
+    const ceilingDirs = pathJail.allowedRoots.map((root) => dirname(root));
+    const gitEnv = buildSanitizedGitEnv(process.env, ceilingDirs);
+    const git = simpleGit({
+      baseDir: canonicalProjectPath,
+      config: [
+        'core.fsmonitor=false',
+        'core.hooksPath=/dev/null',
+        'core.pager=cat',
+        'diff.external=',
+      ],
+    }).env(gitEnv);
+
+    const rawTopLevel = (await git.revparse(['--show-toplevel'])).trim();
+    if (!rawTopLevel) {
+      throw new PathAccessError(`Access denied: ${operation} could not determine repository root`);
+    }
+    const canonicalTopLevel = await realpath(rawTopLevel);
+    if (!pathJail.isCanonicalPathAllowed(canonicalTopLevel)) {
+      throw new PathAccessError(
+        `Access denied: ${operation} repository root is outside permitted directories`
+      );
+    }
+
+    return git;
+  }
+
+  async function getGitStatusSafe(canonicalProjectPath: string): Promise<{ path: string; status: GitStatus }> {
+    const git = await createSafeGit(canonicalProjectPath, 'git-status');
     const status = await git.status();
 
     return {
@@ -211,21 +345,19 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
     };
   }
 
-  async function getGitDiffSafe(rawProjectPath: string, file?: string): Promise<string> {
-    const canonicalProjectPath = await pathJail.resolveExistingPath(rawProjectPath, 'git-diff');
-    const dirInfo = await stat(canonicalProjectPath);
-    if (!dirInfo.isDirectory()) {
-      throw new PathAccessError('Project path must be a directory', 'INVALID_PATH');
-    }
-
-    const git = simpleGit({ baseDir: canonicalProjectPath });
+  async function getGitDiffSafe(canonicalProjectPath: string, file?: string): Promise<string> {
+    const git = await createSafeGit(canonicalProjectPath, 'git-diff');
     let diff: string;
     if (file !== undefined) {
+      const validFile = validateRelativeGitFile(file);
+      if (!validFile) {
+        throw new PathAccessError('Invalid relative git file path', 'INVALID_PATH');
+      }
       // Verify target file stays within project root (blocks traversal & symlink escape)
-      await pathJail.resolveContainedSubpath(canonicalProjectPath, file, 'git-diff');
-      diff = await git.diff(['--', file]);
+      await pathJail.resolveContainedSubpath(canonicalProjectPath, validFile, 'git-diff');
+      diff = await git.diff(['--no-ext-diff', '--no-textconv', '--', validFile]);
     } else {
-      diff = await git.diff(['--']);
+      diff = await git.diff(['--no-ext-diff', '--no-textconv', '--']);
     }
 
     if (Buffer.byteLength(diff, 'utf8') > LIMITS.MAX_GIT_DIFF_BYTES) {
@@ -235,6 +367,36 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
       );
     }
     return diff;
+  }
+
+  async function resolveMessageJailedPath(message: ClientMessage): Promise<string | undefined> {
+    switch (message.type) {
+      case 'start':
+        return pathJail.resolveExistingPath(message.projectPath, 'start');
+      case 'read-file':
+        return pathJail.resolveExistingPath(message.path, 'read');
+      case 'write-file':
+        return pathJail.resolveWritablePath(message.path, 'write');
+      case 'list-files':
+        return pathJail.resolveExistingPath(message.path, 'list');
+      case 'git-status':
+        return pathJail.resolveExistingPath(message.projectPath, 'git-status');
+      case 'git-diff':
+        return pathJail.resolveExistingPath(message.projectPath, 'git-diff');
+      default:
+        return undefined;
+    }
+  }
+
+  function sendErrorFrame(ws: WebSocket, error: unknown, idempotencyKey?: string): void {
+    const code = error instanceof PathAccessError ? error.code : undefined;
+    const errorMessage = error instanceof Error ? error.message : 'Request failed';
+    send(ws, {
+      type: 'error',
+      message: errorMessage,
+      ...(code !== undefined ? { code } : {}),
+      ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+    });
   }
 
   async function handleMessage(ws: WebSocket, raw: RawData): Promise<void> {
@@ -267,15 +429,102 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
       return;
     }
     const message = validated.value;
+    const idempotencyKey =
+      message.type === 'start' || message.type === 'input' ? message.idempotencyKey : undefined;
 
     // Canonical policy enforcement: fail closed on ANY unauthenticated client message
     if (!isMessageAuthorized(state.authenticated, message.type)) {
-      send(ws, { type: 'error', message: 'Authentication required', code: 'AUTH_REQUIRED' });
+      send(ws, {
+        type: 'error',
+        message: 'Authentication required',
+        code: 'AUTH_REQUIRED',
+        ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+      });
       ws.close(4001, 'Authentication required');
       return;
     }
 
+    // Canonical policy enforcement: reject state-mutating operations once server shutdown starts
+    if (closed && messageMutatesState(message.type)) {
+      send(ws, {
+        type: 'error',
+        message: 'Server is shutting down',
+        code: 'SERVER_SHUTTING_DOWN',
+        ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+      });
+      return;
+    }
+
+    // Reserve idempotency key SYNCHRONOUSLY BEFORE any await so concurrent duplicates coalesce
+    let acquiredReservation: Extract<IdempotencyReservation, { readonly status: 'acquired' }> | null =
+      null;
+    if (idempotencyKey !== undefined) {
+      const dedupeKey =
+        message.type === 'start'
+          ? `start:${idempotencyKey}`
+          : `input:${message.type === 'input' ? message.sessionId : ''}:${idempotencyKey}`;
+
+      let reservation: IdempotencyReservation;
+      try {
+        reservation = idempotencyStore.begin(dedupeKey);
+      } catch (err) {
+        sendErrorFrame(ws, err, idempotencyKey);
+        return;
+      }
+
+      if (reservation.status === 'hit') {
+        if (message.type === 'start') {
+          try {
+            attachSessionSubscriber(state, reservation.record.sessionId, true);
+          } catch {
+            // Best effort subscribe on duplicate ack
+          }
+        }
+        send(ws, {
+          type: 'ack',
+          idempotencyKey,
+          sessionId: reservation.record.sessionId,
+          duplicate: true,
+        });
+        return;
+      }
+
+      if (reservation.status === 'in-flight') {
+        try {
+          const settled = await reservation.promise;
+          if (message.type === 'start') {
+            try {
+              attachSessionSubscriber(state, settled.sessionId, true);
+            } catch {
+              // Best effort subscribe on duplicate ack
+            }
+          }
+          send(ws, {
+            type: 'ack',
+            idempotencyKey,
+            sessionId: settled.sessionId,
+            duplicate: true,
+          });
+        } catch (err) {
+          sendErrorFrame(ws, err, idempotencyKey);
+        }
+        return;
+      }
+
+      acquiredReservation = reservation;
+    }
+
+    let reservationCommitted = false;
     try {
+      // Canonical policy enforcement: every path-jailed message resolves through PathJail first
+      let jailedPath: string | undefined;
+      if (messageRequiresPathJail(message.type)) {
+        jailedPath = await resolveMessageJailedPath(message);
+        if (!jailedPath) {
+          throw new PathAccessError(`Path jail verification failed for ${message.type}`);
+        }
+      }
+
       switch (message.type) {
         case 'ping': {
           send(ws, { type: 'pong' });
@@ -283,36 +532,19 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
         }
 
         case 'start': {
-          if (message.idempotencyKey) {
-            const seen = idempotencyStore.lookup(`start:${message.idempotencyKey}`);
-            if (seen) {
-              state.subscribedSessions.add(seen.sessionId);
-              send(ws, {
-                type: 'ack',
-                idempotencyKey: message.idempotencyKey,
-                sessionId: seen.sessionId,
-                duplicate: true,
-              });
-              break;
-            }
-          }
-
-          const canonicalProjectPath = await pathJail.resolveExistingPath(
-            message.projectPath,
-            'start'
-          );
+          const canonicalProjectPath = jailedPath!;
           const sessionId = await processManager.startSession(
             canonicalProjectPath,
             message.resume
           );
-          if (state.subscribedSessions.size < LIMITS.MAX_SUBSCRIPTIONS_PER_CLIENT) {
-            state.subscribedSessions.add(sessionId);
-          }
-          if (message.idempotencyKey) {
-            idempotencyStore.record(`start:${message.idempotencyKey}`, sessionId);
+          attachSessionSubscriber(state, sessionId, true);
+
+          if (acquiredReservation && idempotencyKey !== undefined) {
+            acquiredReservation.commit(sessionId);
+            reservationCommitted = true;
             send(ws, {
               type: 'ack',
-              idempotencyKey: message.idempotencyKey,
+              idempotencyKey,
               sessionId,
               duplicate: false,
             });
@@ -327,26 +559,17 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
 
         case 'stop': {
           processManager.stopSession(message.sessionId);
-          state.subscribedSessions.delete(message.sessionId);
+          const curLifecycle = sessionLifecycle.get(message.sessionId) ?? 'detached';
+          const closingLifecycle = transitionSession(curLifecycle, 'close_req');
+          if (closingLifecycle) {
+            sessionLifecycle.set(message.sessionId, closingLifecycle);
+          }
+          detachSessionSubscriber(state, message.sessionId);
           send(ws, { type: 'session-ended', sessionId: message.sessionId });
           break;
         }
 
         case 'input': {
-          if (message.idempotencyKey) {
-            const dedupeKey = `input:${message.sessionId}:${message.idempotencyKey}`;
-            const seen = idempotencyStore.lookup(dedupeKey);
-            if (seen) {
-              send(ws, {
-                type: 'ack',
-                idempotencyKey: message.idempotencyKey,
-                sessionId: message.sessionId,
-                duplicate: true,
-              });
-              break;
-            }
-          }
-
           if (!processManager.isRunning(message.sessionId)) {
             let cached = sessionManager.getCachedSession(message.sessionId);
             if (!cached) {
@@ -361,9 +584,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
               'auto-resume'
             );
             await processManager.ensureSessionRunning(canonicalPath, message.sessionId);
-            if (state.subscribedSessions.size < LIMITS.MAX_SUBSCRIPTIONS_PER_CLIENT) {
-              state.subscribedSessions.add(message.sessionId);
-            }
+            attachSessionSubscriber(state, message.sessionId, true);
             send(ws, {
               type: 'session-created',
               sessionId: message.sessionId,
@@ -372,14 +593,12 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
           }
 
           processManager.sendInput(message.sessionId, message.content);
-          if (message.idempotencyKey) {
-            idempotencyStore.record(
-              `input:${message.sessionId}:${message.idempotencyKey}`,
-              message.sessionId
-            );
+          if (acquiredReservation && idempotencyKey !== undefined) {
+            acquiredReservation.commit(message.sessionId);
+            reservationCommitted = true;
             send(ws, {
               type: 'ack',
-              idempotencyKey: message.idempotencyKey,
+              idempotencyKey,
               sessionId: message.sessionId,
               duplicate: false,
             });
@@ -388,23 +607,18 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
         }
 
         case 'subscribe': {
-          if (
-            !state.subscribedSessions.has(message.sessionId) &&
-            state.subscribedSessions.size >= LIMITS.MAX_SUBSCRIPTIONS_PER_CLIENT
-          ) {
+          if (!attachSessionSubscriber(state, message.sessionId, true)) {
             send(ws, {
               type: 'error',
               message: 'Maximum subscriptions per connection reached',
               code: 'SUBSCRIPTION_LIMIT',
             });
-            break;
           }
-          state.subscribedSessions.add(message.sessionId);
           break;
         }
 
         case 'unsubscribe': {
-          state.subscribedSessions.delete(message.sessionId);
+          detachSessionSubscriber(state, message.sessionId);
           break;
         }
 
@@ -439,7 +653,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
         }
 
         case 'read-file': {
-          const canonicalPath = await pathJail.resolveExistingPath(message.path, 'read');
+          const canonicalPath = jailedPath!;
           const fileStats = await stat(canonicalPath);
           if (!fileStats.isFile()) {
             throw new PathAccessError('Target path is not a regular file', 'INVALID_PATH');
@@ -463,14 +677,14 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
               'FILE_TOO_LARGE'
             );
           }
-          const canonicalTarget = await pathJail.resolveWritablePath(message.path, 'write');
+          const canonicalTarget = jailedPath!;
           await writeFile(canonicalTarget, message.content, 'utf-8');
           send(ws, { type: 'file-saved', path: message.path });
           break;
         }
 
         case 'list-files': {
-          const canonicalDir = await pathJail.resolveExistingPath(message.path, 'list');
+          const canonicalDir = jailedPath!;
           const dirStats = await stat(canonicalDir);
           if (!dirStats.isDirectory()) {
             throw new PathAccessError('Target path is not a directory', 'INVALID_PATH');
@@ -481,7 +695,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
         }
 
         case 'git-status': {
-          const result = await getGitStatusSafe(message.projectPath);
+          const result = await getGitStatusSafe(jailedPath!);
           send(ws, {
             type: 'git-status-result',
             projectPath: message.projectPath,
@@ -491,7 +705,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
         }
 
         case 'git-diff': {
-          const diff = await getGitDiffSafe(message.projectPath, message.file);
+          const diff = await getGitDiffSafe(jailedPath!, message.file);
           send(ws, {
             type: 'git-diff-result',
             projectPath: message.projectPath,
@@ -502,13 +716,14 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
         }
       }
     } catch (error) {
-      const code = error instanceof PathAccessError ? error.code : undefined;
-      const errorMessage = error instanceof Error ? error.message : 'Request failed';
-      send(ws, {
-        type: 'error',
-        message: errorMessage,
-        ...(code !== undefined ? { code } : {}),
-      });
+      if (acquiredReservation && !reservationCommitted) {
+        acquiredReservation.abort(error);
+      }
+      sendErrorFrame(ws, error, idempotencyKey);
+    } finally {
+      if (acquiredReservation && !reservationCommitted) {
+        acquiredReservation.abort(new Error('Request terminated before completion'));
+      }
     }
   }
 
@@ -584,10 +799,12 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
     });
 
     ws.on('close', () => {
+      detachAllForSocket(clientStates.get(ws));
       clientStates.delete(ws);
     });
 
     ws.on('error', () => {
+      detachAllForSocket(clientStates.get(ws));
       clientStates.delete(ws);
     });
   });
@@ -598,6 +815,14 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
   });
 
   processManager.on('session-ended', ({ sessionId }: { sessionId: string }) => {
+    const cur = sessionLifecycle.get(sessionId);
+    if (cur !== undefined && !isSessionTerminal(cur)) {
+      const closing = cur === 'closing' ? cur : (transitionSession(cur, 'close_req') ?? cur);
+      const closedState = transitionSession(closing, 'close_done');
+      if (closedState && isSessionTerminal(closedState)) {
+        sessionLifecycle.set(sessionId, closedState);
+      }
+    }
     broadcastToSession(sessionId, { type: 'session-ended', sessionId });
   });
 
@@ -617,8 +842,6 @@ export function createAppServer(options: AppServerOptions = {}): AppServerHandle
   if (options.watchSessions !== false) {
     sessionManager.startWatching();
   }
-
-  let closed = false;
 
   return {
     server,

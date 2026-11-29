@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { isPlainObject, validateWsUrl } from '@claude-code-mobile/shared';
 
 const SETTINGS_KEY = 'ccm-settings';
+const SETTINGS_CHANGED_EVENT = 'ccm-settings-changed';
 
 export type Theme = 'light' | 'dark' | 'system';
 export type FontSize = 'small' | 'medium' | 'large';
@@ -131,6 +132,7 @@ function saveSettings(settings: Settings): void {
 
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    window.dispatchEvent(new CustomEvent<Settings>(SETTINGS_CHANGED_EVENT, { detail: settings }));
   } catch (e) {
     console.error('[Settings] Failed to save settings:', e);
   }
@@ -157,6 +159,31 @@ export function useSettings() {
     themeRef.current = loaded.theme;
     applyTheme(loaded.theme);
     setIsLoaded(true);
+
+    const handleSettingsChanged = (event: Event) => {
+      const next =
+        event instanceof CustomEvent && event.detail
+          ? parseStoredSettings(event.detail)
+          : loadSettings();
+      setSettingsState(next);
+      themeRef.current = next.theme;
+      applyTheme(next.theme);
+    };
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === SETTINGS_KEY || event.key === null) {
+        const next = loadSettings();
+        setSettingsState(next);
+        themeRef.current = next.theme;
+        applyTheme(next.theme);
+      }
+    };
+
+    window.addEventListener(SETTINGS_CHANGED_EVENT, handleSettingsChanged);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener(SETTINGS_CHANGED_EVENT, handleSettingsChanged);
+      window.removeEventListener('storage', handleStorage);
+    };
   }, []);
 
   useEffect(() => {
@@ -214,6 +241,7 @@ export function useSettings() {
     setSettingsState(defaultSettings);
     themeRef.current = defaultSettings.theme;
     applyTheme(defaultSettings.theme);
+    window.dispatchEvent(new CustomEvent<Settings>(SETTINGS_CHANGED_EVENT, { detail: defaultSettings }));
   }, []);
 
   return {

@@ -1,16 +1,38 @@
-import webpush from 'web-push';
+import { lookup as dnsLookupAll } from 'node:dns/promises';
+import type { LookupAddress } from 'node:dns';
+import https from 'node:https';
+import webpush, { type RequestOptions } from 'web-push';
 import {
   LIMITS,
+  isPrivateOrReservedIp,
   validatePushEndpoint,
   validatePushSubscription,
   type ValidatedPushSubscription,
 } from '@claude-code-mobile/shared';
 import { atomicWriteJsonFile, readValidatedJsonFile } from './primitives/atomic-store.js';
 
+export type DnsLookupFn = (hostname: string) => Promise<readonly LookupAddress[]>;
+export type SendNotificationFn = (
+  subscription: ValidatedPushSubscription,
+  payload: string,
+  options: RequestOptions
+) => Promise<unknown>;
+
 export interface PushServiceOptions {
   storePath?: string;
   maxSubscriptions?: number;
+  dnsLookup?: DnsLookupFn;
+  sendNotification?: SendNotificationFn;
+  vapidConfigured?: boolean;
 }
+
+const defaultDnsLookup: DnsLookupFn = async (hostname: string) => {
+  return dnsLookupAll(hostname, { all: true, verbatim: true });
+};
+
+const defaultSendNotification: SendNotificationFn = (subscription, payload, options) => {
+  return webpush.sendNotification(subscription, payload, options);
+};
 
 function getHttpStatusCode(error: unknown): number | undefined {
   if (
@@ -37,6 +59,9 @@ export class PushService {
   private readonly subscriptions = new Map<string, ValidatedPushSubscription>();
   private readonly maxSubscriptions: number;
   private readonly storePath?: string;
+  private readonly dnsLookup: DnsLookupFn;
+  private readonly sendNotificationFn: SendNotificationFn;
+  private persistQueue: Promise<void> = Promise.resolve();
   private isConfigured = false;
 
   constructor(options: PushServiceOptions = {}) {
@@ -45,6 +70,13 @@ export class PushService {
       Math.min(LIMITS.MAX_PUSH_SUBSCRIPTIONS, options.maxSubscriptions ?? LIMITS.MAX_PUSH_SUBSCRIPTIONS)
     );
     this.storePath = options.storePath;
+    this.dnsLookup = options.dnsLookup ?? defaultDnsLookup;
+    this.sendNotificationFn = options.sendNotification ?? defaultSendNotification;
+
+    if (options.vapidConfigured !== undefined) {
+      this.isConfigured = options.vapidConfigured;
+      return;
+    }
 
     const vapidPublicKey = process.env.VAPID_PUBLIC_KEY;
     const vapidPrivateKey = process.env.VAPID_PRIVATE_KEY;
@@ -82,9 +114,61 @@ export class PushService {
     }
   }
 
-  async persistToDisk(): Promise<void> {
-    if (!this.storePath) return;
-    await atomicWriteJsonFile(this.storePath, Array.from(this.subscriptions.values()), 0o600);
+  /**
+   * Serialize atomic disk writes through an async queue so concurrent mutations
+   * never overwrite newer state with a stale snapshot.
+   */
+  persistToDisk(): Promise<void> {
+    if (!this.storePath) return Promise.resolve();
+    const targetPath = this.storePath;
+    const next = this.persistQueue.then(
+      () => atomicWriteJsonFile(targetPath, Array.from(this.subscriptions.values()), 0o600),
+      () => atomicWriteJsonFile(targetPath, Array.from(this.subscriptions.values()), 0o600)
+    );
+    this.persistQueue = next.catch(() => {});
+    return next;
+  }
+
+  /**
+   * Resolve DNS for a validated push endpoint, verify EVERY resolved IP is globally
+   * routable (blocking loopback/private/link-local/CGNAT/multicast/NAT64/rebinding),
+   * and return an https.Agent pinned strictly to the validated IP(s).
+   */
+  async createPinnedHttpsAgent(endpoint: string): Promise<https.Agent> {
+    const validated = validatePushEndpoint(endpoint);
+    if (!validated.ok) {
+      throw new Error(validated.error);
+    }
+
+    const parsed = new URL(validated.value);
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    const resolved = await this.dnsLookup(hostname);
+    if (!resolved || resolved.length === 0) {
+      throw new Error('Push endpoint DNS resolution returned no addresses');
+    }
+
+    for (const record of resolved) {
+      if (isPrivateOrReservedIp(record.address)) {
+        throw new Error('Push endpoint resolved to a non-global IP address');
+      }
+    }
+
+    const pinnedAddresses: LookupAddress[] = resolved.map((r) => ({
+      address: r.address,
+      family: r.family,
+    }));
+    const primary = pinnedAddresses[0];
+
+    return new https.Agent({
+      keepAlive: false,
+      lookup: (_host, options, callback) => {
+        if (options && typeof options === 'object' && options.all) {
+          callback(null, pinnedAddresses);
+        } else {
+          callback(null, primary.address, primary.family);
+        }
+      },
+    });
   }
 
   /**
@@ -129,7 +213,7 @@ export class PushService {
   }
 
   /**
-   * Send notification to a specific validated subscription
+   * Send notification to a specific validated subscription using DNS-verified IP pinning
    */
   async sendToSubscription(
     subscription: ValidatedPushSubscription,
@@ -144,8 +228,13 @@ export class PushService {
       return false;
     }
 
+    let pinnedAgent: https.Agent | null = null;
     try {
-      await webpush.sendNotification(subscription, JSON.stringify(payload));
+      pinnedAgent = await this.createPinnedHttpsAgent(subscription.endpoint);
+      await this.sendNotificationFn(subscription, JSON.stringify(payload), {
+        agent: pinnedAgent,
+        timeout: 10_000,
+      });
       return true;
     } catch (error: unknown) {
       const statusCode = getHttpStatusCode(error);
@@ -157,6 +246,8 @@ export class PushService {
         this.removeSubscription(subscription.endpoint);
       }
       return false;
+    } finally {
+      pinnedAgent?.destroy();
     }
   }
 

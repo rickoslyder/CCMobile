@@ -304,6 +304,14 @@ export function isMessageAuthorized(
   return !policy.requiresAuth || authenticated;
 }
 
+export function messageRequiresPathJail(messageType: ClientMessageType): boolean {
+  return CLIENT_MESSAGE_POLICY[messageType].requiresPathJail;
+}
+
+export function messageMutatesState(messageType: ClientMessageType): boolean {
+  return CLIENT_MESSAGE_POLICY[messageType].mutatesState;
+}
+
 // ----------------------------------------------------------------------------
 // 6. Path-Containment Boundary Classification & Pure Prefix/Separator Guard
 // ----------------------------------------------------------------------------
@@ -315,6 +323,7 @@ export const PATH_BOUNDARY_CLASSES = [
   'outside',
   'has_nul',
   'relative_input',
+  'unnormalized_segment',
   'symlink_escape',
 ] as const;
 
@@ -327,8 +336,11 @@ export const PATH_BOUNDARY_ALLOW_TABLE: Readonly<Record<PathBoundaryClass, boole
   outside: false,
   has_nul: false,
   relative_input: false,
+  unnormalized_segment: false,
   symlink_escape: false,
 };
+
+const UNNORMALIZED_PATH_SEGMENT_RE = /(?:^|\/)\.\.?(?:\/|$)/;
 
 function stripTrailingSlashes(p: string): string {
   if (p === '/') return '/';
@@ -357,6 +369,12 @@ export function classifyNormalizedPath(
   }
   if (!canonicalRoot.startsWith('/') || !canonicalCandidate.startsWith('/')) {
     return 'relative_input';
+  }
+  if (
+    UNNORMALIZED_PATH_SEGMENT_RE.test(canonicalRoot) ||
+    UNNORMALIZED_PATH_SEGMENT_RE.test(canonicalCandidate)
+  ) {
+    return 'unnormalized_segment';
   }
 
   const root = stripTrailingSlashes(canonicalRoot);

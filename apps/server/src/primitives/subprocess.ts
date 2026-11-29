@@ -1,3 +1,5 @@
+import type { ChildProcess } from 'node:child_process';
+import { delimiter } from 'node:path';
 import { validateSessionId } from '@claude-code-mobile/shared';
 
 const SERVER_SECRET_ENV_KEYS = new Set([
@@ -8,6 +10,27 @@ const SERVER_SECRET_ENV_KEYS = new Set([
   'VAPID_EMAIL',
   'PUSH_API_SECRET',
   'ALLOWED_ORIGINS',
+]);
+
+const GIT_SENSITIVE_OR_OVERRIDE_ENV_KEYS = new Set([
+  'ANTHROPIC_API_KEY',
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_EXTERNAL_DIFF',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+  'GIT_SSH_COMMAND',
+  'GIT_ASKPASS',
+  'SSH_ASKPASS',
+  'GIT_EDITOR',
+  'GIT_PAGER',
+  'GIT_EXEC_PATH',
+  'GIT_TEMPLATE_DIR',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_REPLACE_REF_BASE',
 ]);
 
 const DEFAULT_ALLOWED_TOOLS = [
@@ -85,6 +108,73 @@ export function buildSanitizedChildEnv(
   sanitized.FORCE_COLOR = '0';
   sanitized.TERM = 'dumb';
   return sanitized;
+}
+
+/**
+ * Sanitized environment for git subprocesses: reuses Layer-0 secret stripping,
+ * removes ANTHROPIC_API_KEY and dangerous GIT_* env overrides, disables system gitconfig
+ * & interactive prompts, and constrains repository discovery with GIT_CEILING_DIRECTORIES.
+ */
+export function buildSanitizedGitEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  ceilingDirectories: readonly string[] = []
+): Record<string, string> {
+  const childEnv = buildSanitizedChildEnv(baseEnv);
+  const gitEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(childEnv)) {
+    if (value === undefined) continue;
+    if (GIT_SENSITIVE_OR_OVERRIDE_ENV_KEYS.has(key)) continue;
+    gitEnv[key] = value;
+  }
+  gitEnv.GIT_CONFIG_NOSYSTEM = '1';
+  gitEnv.GIT_TERMINAL_PROMPT = '0';
+  const uniqueCeilings = Array.from(new Set(ceilingDirectories.filter((d) => d.length > 0)));
+  if (uniqueCeilings.length > 0) {
+    gitEnv.GIT_CEILING_DIRECTORIES = uniqueCeilings.join(delimiter);
+  }
+  return gitEnv;
+}
+
+/**
+ * Signal an entire POSIX process group (-pid) when child was spawned with `detached: true`,
+ * falling back to direct child signaling on Windows or if the process group already exited.
+ */
+export function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid;
+  if (process.platform !== 'win32' && pid !== undefined && pid > 0) {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch (err) {
+      const code = err && typeof err === 'object' && 'code' in err ? err.code : undefined;
+      if (code !== 'ESRCH') {
+        // Fall through to direct child kill if group signaling fails
+      }
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Process already exited
+  }
+}
+
+export function destroyChildStdio(child: ChildProcess): void {
+  try {
+    child.stdin?.destroy();
+  } catch {
+    // ignore
+  }
+  try {
+    child.stdout?.destroy();
+  } catch {
+    // ignore
+  }
+  try {
+    child.stderr?.destroy();
+  } catch {
+    // ignore
+  }
 }
 
 /**

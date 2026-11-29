@@ -28,12 +28,15 @@ function toLeanIdent(raw) {
   return String(raw).replace(/-/g, '_');
 }
 
-function renderEnum(typeName, values) {
+function renderEnum(typeName, listName, values) {
   const lines = [`inductive ${typeName} where`];
   for (const v of values) {
     lines.push(`  | ${toLeanIdent(v)}`);
   }
   lines.push('  deriving DecidableEq, Repr, BEq');
+  lines.push('');
+  lines.push(`abbrev ${listName} : List ${typeName} :=`);
+  lines.push(`  [${values.map((v) => `.${toLeanIdent(v)}`).join(', ')}]`);
   lines.push('');
   return lines.join('\n');
 }
@@ -74,8 +77,8 @@ chunks.push('namespace CcmobileTables');
 chunks.push('');
 
 // 1. Process lifecycle
-chunks.push(renderEnum('ProcessState', live.PROCESS_LIFECYCLE_STATES));
-chunks.push(renderEnum('ProcessEvent', live.PROCESS_LIFECYCLE_EVENTS));
+chunks.push(renderEnum('ProcessState', 'allProcessStates', live.PROCESS_LIFECYCLE_STATES));
+chunks.push(renderEnum('ProcessEvent', 'allProcessEvents', live.PROCESS_LIFECYCLE_EVENTS));
 chunks.push(
   renderTransitionFn(
     'transitionProcess',
@@ -103,8 +106,8 @@ chunks.push(
 );
 
 // 2. Session lifecycle
-chunks.push(renderEnum('SessionState', live.SESSION_LIFECYCLE_STATES));
-chunks.push(renderEnum('SessionEvent', live.SESSION_LIFECYCLE_EVENTS));
+chunks.push(renderEnum('SessionState', 'allSessionStates', live.SESSION_LIFECYCLE_STATES));
+chunks.push(renderEnum('SessionEvent', 'allSessionEvents', live.SESSION_LIFECYCLE_EVENTS));
 chunks.push(
   renderTransitionFn(
     'transitionSession',
@@ -122,8 +125,8 @@ chunks.push(
 );
 
 // 3. WebSocket connection lifecycle
-chunks.push(renderEnum('WsState', live.WS_CONNECTION_STATES));
-chunks.push(renderEnum('WsEvent', live.WS_CONNECTION_EVENTS));
+chunks.push(renderEnum('WsState', 'allWsStates', live.WS_CONNECTION_STATES));
+chunks.push(renderEnum('WsEvent', 'allWsEvents', live.WS_CONNECTION_EVENTS));
 chunks.push(
   renderTransitionFn(
     'transitionWsConnection',
@@ -141,8 +144,8 @@ chunks.push(
 );
 
 // 4. Offline queue item lifecycle
-chunks.push(renderEnum('QueueItemState', live.QUEUE_ITEM_STATES));
-chunks.push(renderEnum('QueueItemEvent', live.QUEUE_ITEM_EVENTS));
+chunks.push(renderEnum('QueueItemState', 'allQueueItemStates', live.QUEUE_ITEM_STATES));
+chunks.push(renderEnum('QueueItemEvent', 'allQueueItemEvents', live.QUEUE_ITEM_EVENTS));
 chunks.push(
   renderTransitionFn(
     'transitionQueueItem',
@@ -160,7 +163,7 @@ chunks.push(
 );
 
 // 5. Client message authorization & path-jail policy
-chunks.push(renderEnum('ClientMessageType', live.CLIENT_MESSAGE_TYPES));
+chunks.push(renderEnum('ClientMessageType', 'allClientMessageTypes', live.CLIENT_MESSAGE_TYPES));
 chunks.push(
   renderBoolPredicate(
     'messageRequiresAuth',
@@ -198,7 +201,7 @@ chunks.push(
 );
 
 // 6. Path boundary allowlist table
-chunks.push(renderEnum('PathBoundaryClass', live.PATH_BOUNDARY_CLASSES));
+chunks.push(renderEnum('PathBoundaryClass', 'allPathBoundaryClasses', live.PATH_BOUNDARY_CLASSES));
 chunks.push(
   renderBoolPredicate(
     'pathBoundaryAllowed',

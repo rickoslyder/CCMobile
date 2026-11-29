@@ -34,7 +34,10 @@ function canonicalizeRootSync(rawRoot: string): string {
   }
 }
 
-async function resolveWithNearestExistingAncestor(absTarget: string): Promise<string> {
+async function resolveWithNearestExistingAncestor(
+  absTarget: string,
+  operation: string
+): Promise<string> {
   let probe = absTarget;
   while (true) {
     try {
@@ -44,13 +47,73 @@ async function resolveWithNearestExistingAncestor(absTarget: string): Promise<st
     } catch (err) {
       const code = getErrnoCode(err);
       if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        throw err;
+        throw new PathAccessError(`Access denied: unable to resolve path for ${operation}`);
       }
+      // Check if probe itself is a dangling symlink before climbing past it
+      try {
+        const st = await lstat(probe);
+        if (st.isSymbolicLink()) {
+          throw new PathAccessError(
+            `Access denied: ${operation} cannot traverse dangling symlink`
+          );
+        }
+      } catch (lstatErr) {
+        if (lstatErr instanceof PathAccessError) {
+          throw lstatErr;
+        }
+        const lstatCode = getErrnoCode(lstatErr);
+        if (lstatCode !== 'ENOENT' && lstatCode !== 'ENOTDIR') {
+          throw new PathAccessError(`Access denied: unable to inspect path for ${operation}`);
+        }
+      }
+
       const parent = dirname(probe);
       if (parent === probe) {
         return absTarget;
       }
       probe = parent;
+    }
+  }
+}
+
+async function assertIntermediateSymlinksContained(
+  baseDir: string,
+  targetAbs: string,
+  operation: string,
+  isContained: (canonicalPath: string) => boolean
+): Promise<void> {
+  const rel = relative(baseDir, targetAbs);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    return;
+  }
+  const segments = rel.split('/').filter(Boolean);
+  let cur = baseDir;
+  for (const seg of segments) {
+    cur = join(cur, seg);
+    let st: Awaited<ReturnType<typeof lstat>>;
+    try {
+      st = await lstat(cur);
+    } catch (err) {
+      const code = getErrnoCode(err);
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        break;
+      }
+      throw new PathAccessError(`Access denied: unable to inspect path for ${operation}`);
+    }
+    if (st.isSymbolicLink()) {
+      let realCur: string;
+      try {
+        realCur = await realpath(cur);
+      } catch {
+        throw new PathAccessError(
+          `Access denied: ${operation} cannot traverse dangling symlink`
+        );
+      }
+      if (!isContained(realCur)) {
+        throw new PathAccessError(
+          `Access denied: ${operation} symlink escapes permitted directories`
+        );
+      }
     }
   }
 }
@@ -107,8 +170,8 @@ export function createPathJail(rawAllowedRoots: readonly string[]): PathJail {
     } catch (err) {
       const code = getErrnoCode(err);
       if (code === 'ENOENT' || code === 'ENOTDIR') {
-        // Still verify ancestor containment so callers cannot probe arbitrary outside paths
-        const canonicalViaAncestor = await resolveWithNearestExistingAncestor(absTarget);
+        // Still verify ancestor containment and reject dangling symlinks
+        const canonicalViaAncestor = await resolveWithNearestExistingAncestor(absTarget, operation);
         if (!isCanonicalPathAllowed(canonicalViaAncestor)) {
           throw new PathAccessError(
             `Access denied: ${operation} not allowed for path outside permitted directories`
@@ -138,7 +201,7 @@ export function createPathJail(rawAllowedRoots: readonly string[]): PathJail {
       targetStat = await lstat(absTarget);
     } catch (err) {
       const code = getErrnoCode(err);
-      if (code !== 'ENOENT') {
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
         throw new PathAccessError(`Access denied: unable to inspect target for ${operation}`);
       }
     }
@@ -168,10 +231,21 @@ export function createPathJail(rawAllowedRoots: readonly string[]): PathJail {
       return realTarget;
     }
 
-    const canonicalTarget = await resolveWithNearestExistingAncestor(absTarget);
+    const canonicalTarget = await resolveWithNearestExistingAncestor(absTarget, operation);
     if (!isCanonicalPathAllowed(canonicalTarget)) {
       throw new PathAccessError(
         `Access denied: ${operation} not allowed for path outside permitted directories`
+      );
+    }
+
+    // Walk component-by-component below matched root to block intermediate escaping/dangling symlinks
+    const matchedRoot = allowedRoots.find((root) => isNormalizedPathContained(root, absTarget));
+    if (matchedRoot) {
+      await assertIntermediateSymlinksContained(
+        matchedRoot,
+        absTarget,
+        operation,
+        isCanonicalPathAllowed
       );
     }
 
@@ -197,7 +271,7 @@ export function createPathJail(rawAllowedRoots: readonly string[]): PathJail {
 
     const canonicalRoot = await resolveExistingPath(rootDir, operation);
     const candidateAbs = resolve(canonicalRoot, relativeSubpath);
-    const canonicalCandidate = await resolveWithNearestExistingAncestor(candidateAbs);
+    const canonicalCandidate = await resolveWithNearestExistingAncestor(candidateAbs, operation);
 
     if (!isNormalizedPathContained(canonicalRoot, canonicalCandidate)) {
       throw new PathAccessError(
@@ -205,24 +279,40 @@ export function createPathJail(rawAllowedRoots: readonly string[]): PathJail {
       );
     }
 
-    // If leaf is a symlink, verify its resolved target stays inside canonicalRoot
+    // Reject any intermediate or leaf symlink that is dangling or escapes canonicalRoot
+    await assertIntermediateSymlinksContained(
+      canonicalRoot,
+      candidateAbs,
+      operation,
+      (p) => isNormalizedPathContained(canonicalRoot, p)
+    );
+
+    // If leaf is a symlink, resolve and return its verified canonical target (never swallow ENOENT)
+    let leafStat: Awaited<ReturnType<typeof lstat>> | null = null;
     try {
-      const st = await lstat(candidateAbs);
-      if (st.isSymbolicLink()) {
-        const realLeaf = await realpath(candidateAbs);
-        if (!isNormalizedPathContained(canonicalRoot, realLeaf)) {
-          throw new PathAccessError(
-            `Access denied: ${operation} symlink escapes project root`
-          );
-        }
-        return realLeaf;
-      }
+      leafStat = await lstat(candidateAbs);
     } catch (err) {
-      if (err instanceof PathAccessError) throw err;
       const code = getErrnoCode(err);
-      if (code !== 'ENOENT') {
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
         throw new PathAccessError(`Access denied: unable to inspect subpath for ${operation}`);
       }
+    }
+
+    if (leafStat?.isSymbolicLink()) {
+      let realLeaf: string;
+      try {
+        realLeaf = await realpath(candidateAbs);
+      } catch {
+        throw new PathAccessError(
+          `Access denied: ${operation} cannot traverse dangling symlink`
+        );
+      }
+      if (!isNormalizedPathContained(canonicalRoot, realLeaf)) {
+        throw new PathAccessError(
+          `Access denied: ${operation} symlink escapes project root`
+        );
+      }
+      return realLeaf;
     }
 
     return canonicalCandidate;

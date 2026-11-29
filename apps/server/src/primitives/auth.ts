@@ -54,19 +54,31 @@ export function isWeakSecret(secret: string, nodeEnv: string): boolean {
 }
 
 export function parseAllowedOrigins(raw: string | undefined): string[] {
-  if (!raw) return [];
+  if (!raw || raw.trim().length === 0) return [];
   const origins: string[] = [];
   for (const part of raw.split(',')) {
     const trimmed = part.trim();
-    if (!trimmed) continue;
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        origins.push(parsed.origin);
-      }
-    } catch {
-      // Ignore malformed origin entry
+    if (!trimmed) {
+      throw new Error('Invalid ALLOWED_ORIGINS configuration: empty origin entry');
     }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error(`Invalid ALLOWED_ORIGINS entry: "${trimmed}"`);
+    }
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      parsed.username ||
+      parsed.password ||
+      parsed.origin === 'null'
+    ) {
+      throw new Error(`Invalid ALLOWED_ORIGINS entry: "${trimmed}"`);
+    }
+    origins.push(parsed.origin);
+  }
+  if (origins.length === 0) {
+    throw new Error('Invalid ALLOWED_ORIGINS configuration: no valid origins provided');
   }
   return Array.from(new Set(origins));
 }
@@ -77,13 +89,16 @@ export function buildAuthConfig(env: NodeJS.ProcessEnv = process.env): AuthConfi
   const jwtSecret = (env.JWT_SECRET || '').trim();
   const allowedOrigins = parseAllowedOrigins(env.ALLOWED_ORIGINS);
 
-  // Explicit dev-only opt-in: only allow unauthenticated mode when NODE_ENV=development
-  // AND neither API_KEY nor JWT_SECRET is set. Production/staging ALWAYS fail closed.
+  // Strict opt-in dev-only no-auth mode: ONLY when NODE_ENV=development,
+  // neither API_KEY nor JWT_SECRET is set, AND explicit opt-in flag === 'true'.
+  // Unset NODE_ENV, staging, production, and default development ALL fail closed.
+  const explicitDevNoAuthOptIn =
+    env.ALLOW_INSECURE_DEV_NO_AUTH === 'true' || env.ALLOW_INSECURE_DEV_AUTH === 'true';
   const allowInsecureDevNoAuth =
     nodeEnv === 'development' &&
     apiKey.length === 0 &&
     jwtSecret.length === 0 &&
-    env.ALLOW_INSECURE_DEV_AUTH !== 'false';
+    explicitDevNoAuthOptIn;
 
   return {
     nodeEnv,

@@ -163,10 +163,15 @@ export function useWebSocket(options: UseWebSocketOptions = {}) {
           }
         } else if (message.type === 'ack') {
           controller.onServerAck(generation, message.idempotencyKey);
-        } else if (message.type === 'error' && message.code === 'AUTH_REQUIRED') {
-          controller.onAuthFailed(generation);
-          updateStatus('error');
-          setLastError('Authentication required');
+        } else if (message.type === 'error') {
+          if (message.idempotencyKey) {
+            controller.onServerError(generation, message.idempotencyKey);
+          }
+          if (message.code === 'AUTH_REQUIRED') {
+            controller.onAuthFailed(generation);
+            updateStatus('error');
+            setLastError('Authentication required');
+          }
         }
 
         onMessageRef.current?.(message);

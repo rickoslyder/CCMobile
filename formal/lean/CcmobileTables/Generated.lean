@@ -12,6 +12,9 @@ inductive ProcessState where
   | failed
   deriving DecidableEq, Repr, BEq
 
+abbrev allProcessStates : List ProcessState :=
+  [.idle, .starting, .running, .interrupting, .exited, .failed]
+
 inductive ProcessEvent where
   | spawn
   | spawn_ok
@@ -21,6 +24,9 @@ inductive ProcessEvent where
   | exit_ok
   | exit_err
   deriving DecidableEq, Repr, BEq
+
+abbrev allProcessEvents : List ProcessEvent :=
+  [.spawn, .spawn_ok, .spawn_err, .interrupt, .sigkill, .exit_ok, .exit_err]
 
 def transitionProcess (s : ProcessState) (e : ProcessEvent) : Option ProcessState :=
   match s, e with
@@ -72,12 +78,18 @@ inductive SessionState where
   | closed
   deriving DecidableEq, Repr, BEq
 
+abbrev allSessionStates : List SessionState :=
+  [.detached, .attached, .closing, .closed]
+
 inductive SessionEvent where
   | attach
   | detach_last
   | close_req
   | close_done
   deriving DecidableEq, Repr, BEq
+
+abbrev allSessionEvents : List SessionEvent :=
+  [.attach, .detach_last, .close_req, .close_done]
 
 def transitionSession (s : SessionState) (e : SessionEvent) : Option SessionState :=
   match s, e with
@@ -104,6 +116,9 @@ inductive WsState where
   | reconnecting
   deriving DecidableEq, Repr, BEq
 
+abbrev allWsStates : List WsState :=
+  [.disconnected, .connecting, .authenticating, .connected, .reconnecting]
+
 inductive WsEvent where
   | connect
   | socket_open
@@ -113,6 +128,9 @@ inductive WsEvent where
   | reconnect_tick
   | disconnect
   deriving DecidableEq, Repr, BEq
+
+abbrev allWsEvents : List WsEvent :=
+  [.connect, .socket_open, .auth_ok, .auth_fail, .socket_close, .reconnect_tick, .disconnect]
 
 def transitionWsConnection (s : WsState) (e : WsEvent) : Option WsState :=
   match s, e with
@@ -149,6 +167,9 @@ inductive QueueItemState where
   | failed
   deriving DecidableEq, Repr, BEq
 
+abbrev allQueueItemStates : List QueueItemState :=
+  [.queued, .sending, .acked, .failed]
+
 inductive QueueItemEvent where
   | dispatch
   | ack
@@ -156,6 +177,9 @@ inductive QueueItemEvent where
   | nack_fatal
   | recover_inflight
   deriving DecidableEq, Repr, BEq
+
+abbrev allQueueItemEvents : List QueueItemEvent :=
+  [.dispatch, .ack, .nack_retry, .nack_fatal, .recover_inflight]
 
 def transitionQueueItem (s : QueueItemState) (e : QueueItemEvent) : Option QueueItemState :=
   match s, e with
@@ -190,6 +214,9 @@ inductive ClientMessageType where
   | git_diff
   | ping
   deriving DecidableEq, Repr, BEq
+
+abbrev allClientMessageTypes : List ClientMessageType :=
+  [.input, .start, .stop, .subscribe, .unsubscribe, .list_sessions, .list_projects, .get_session_messages, .read_file, .write_file, .list_files, .git_status, .git_diff, .ping]
 
 def messageRequiresAuth (x : ClientMessageType) : Bool :=
   match x with
@@ -280,8 +307,12 @@ inductive PathBoundaryClass where
   | outside
   | has_nul
   | relative_input
+  | unnormalized_segment
   | symlink_escape
   deriving DecidableEq, Repr, BEq
+
+abbrev allPathBoundaryClasses : List PathBoundaryClass :=
+  [.exact_match, .child_with_sep, .sibling_prefix_collision, .outside, .has_nul, .relative_input, .unnormalized_segment, .symlink_escape]
 
 def pathBoundaryAllowed (x : PathBoundaryClass) : Bool :=
   match x with
@@ -291,6 +322,7 @@ def pathBoundaryAllowed (x : PathBoundaryClass) : Bool :=
   | .outside => false
   | .has_nul => false
   | .relative_input => false
+  | .unnormalized_segment => false
   | .symlink_escape => false
 
 end CcmobileTables

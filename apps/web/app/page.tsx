@@ -4,6 +4,7 @@ import { useState, useCallback, useMemo, useEffect, useRef, Suspense } from 'rea
 import { useSearchParams } from 'next/navigation';
 import { Menu, Plus, FolderOpen, Settings, Wifi, WifiOff, Loader2, LogOut, GitBranch, FileCode } from 'lucide-react';
 import { useWebSocket, type ConnectionStatus } from '@/hooks/use-websocket';
+import { useOfflineQueue } from '@/hooks/use-offline-queue';
 import { useSettings } from '@/hooks/use-settings';
 import { MessageList } from '@/components/chat/message-list';
 import { MessageInput } from '@/components/chat/message-input';
@@ -155,6 +156,16 @@ function HomePageContent() {
   const sendRef = useRef<((msg: ClientMessage) => boolean) | null>(null);
   const pendingMessageRef = useRef<string | null>(null);
 
+  const offlineSendAdapter = useCallback(async (msg: ClientMessage): Promise<boolean> => {
+    return Boolean(sendRef.current?.(msg));
+  }, []);
+  const {
+    isOnline,
+    enqueueMessage: enqueueOfflineMessage,
+    syncPendingMessages,
+    cacheSession,
+  } = useOfflineQueue(offlineSendAdapter);
+
   const fileListRpcRef = useRef(new PendingRpcMap<FileEntry[]>());
   const fileReadRpcRef = useRef(new PendingRpcMap<string>());
   const fileWriteRpcRef = useRef(new PendingRpcMap<void>());
@@ -244,6 +255,7 @@ function HomePageContent() {
           setShowLogin(false);
           sendRef.current?.({ type: 'list-sessions' });
           sendRef.current?.({ type: 'list-projects' });
+          void syncPendingMessages();
           break;
 
         case 'sessions-list':
@@ -254,15 +266,19 @@ function HomePageContent() {
           setProjects(message.projects);
           break;
 
-        case 'session-messages':
-          setMessages(
-            message.messages.map((m) => ({
-              ...m,
-              timestamp: new Date(m.timestamp),
-            }))
-          );
+        case 'session-messages': {
+          if (currentSessionRef.current?.id !== message.sessionId) {
+            break;
+          }
+          const normalized = message.messages.map((m) => ({
+            ...m,
+            timestamp: new Date(m.timestamp),
+          }));
+          setMessages(normalized);
           setIsLoadingMessages(false);
+          void cacheSession(message.sessionId, normalized);
           break;
+        }
 
         case 'session-created': {
           const curr = currentSessionRef.current;
@@ -300,6 +316,9 @@ function HomePageContent() {
         }
 
         case 'output':
+          if (currentSessionRef.current?.id !== message.sessionId) {
+            break;
+          }
           if (message.stream) {
             setStreamingContent((prev) => prev + message.content);
           } else {
@@ -368,6 +387,7 @@ function HomePageContent() {
           if (message.code === 'AUTH_REQUIRED') {
             setAuthError('Invalid API key. Please try again.');
             setShowLogin(true);
+            setToken('');
             setStoredToken('');
           } else {
             showTransientError(message.message);
@@ -380,7 +400,7 @@ function HomePageContent() {
           break;
       }
     },
-    [showTransientError]
+    [cacheSession, showTransientError, syncPendingMessages]
   );
 
   const handleStatusChange = useCallback(
@@ -441,6 +461,11 @@ function HomePageContent() {
 
   const startNewSession = useCallback(
     (projectPath: string) => {
+      if (currentSessionRef.current) {
+        send({ type: 'unsubscribe', sessionId: currentSessionRef.current.id });
+      }
+      setStreamingContent('');
+      setIsStreaming(false);
       send({ type: 'start', projectPath });
       setDrawerOpen(false);
     },
@@ -449,7 +474,13 @@ function HomePageContent() {
 
   const resumeSession = useCallback(
     (session: Session) => {
+      const prevSession = currentSessionRef.current;
+      if (prevSession && prevSession.id !== session.id) {
+        send({ type: 'unsubscribe', sessionId: prevSession.id });
+      }
       setCurrentSession(session);
+      setStreamingContent('');
+      setIsStreaming(false);
       setMessages([]);
       setIsLoadingMessages(true);
       send({ type: 'get-session-messages', sessionId: session.id });
@@ -474,12 +505,14 @@ function HomePageContent() {
       if (!currentSession) {
         pendingMessageRef.current = content;
         send({ type: 'start', projectPath: defaultProjectPath });
+      } else if (!isOnline) {
+        void enqueueOfflineMessage({ type: 'input', sessionId: currentSession.id, content });
       } else {
         send({ type: 'input', sessionId: currentSession.id, content });
         setIsStreaming(true);
       }
     },
-    [currentSession, defaultProjectPath, send]
+    [currentSession, defaultProjectPath, enqueueOfflineMessage, isOnline, send]
   );
 
   const handleListFiles = useCallback(

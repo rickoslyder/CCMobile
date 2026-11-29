@@ -97,6 +97,7 @@ export function useOfflineQueue(defaultSendFn?: (message: ClientMessage) => Prom
   );
   const [pendingCount, setPendingCount] = useState(0);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [lastStorageError, setLastStorageError] = useState<string | null>(null);
 
   useEffect(() => {
     sendFnRef.current = defaultSendFn;
@@ -124,6 +125,11 @@ export function useOfflineQueue(defaultSendFn?: (message: ClientMessage) => Prom
       if (mountedRef.current) setIsSyncing(true);
       try {
         await engine.sync(effectiveSend);
+      } catch (error) {
+        console.error('[OfflineQueue] Sync failed:', error);
+        if (mountedRef.current) {
+          setLastStorageError(error instanceof Error ? error.message : 'Offline queue sync failed');
+        }
       } finally {
         if (mountedRef.current) setIsSyncing(false);
         await updatePendingCount();
@@ -159,13 +165,21 @@ export function useOfflineQueue(defaultSendFn?: (message: ClientMessage) => Prom
           return;
         }
 
-        dbRef.current = db;
         const engine = new OfflineQueueEngine(createIdbAdapter(db));
-        engineRef.current = engine;
         await engine.recoverInFlight();
+        if (!active) {
+          db.close();
+          return;
+        }
+
+        dbRef.current = db;
+        engineRef.current = engine;
         await updatePendingCount();
       } catch (error) {
         console.error('[OfflineQueue] Failed to initialize DB:', error);
+        if (mountedRef.current) {
+          setLastStorageError(error instanceof Error ? error.message : 'Failed to initialize storage');
+        }
       }
     };
 
@@ -201,14 +215,22 @@ export function useOfflineQueue(defaultSendFn?: (message: ClientMessage) => Prom
   }, [syncPendingMessages]);
 
   const enqueueMessage = useCallback(
-    async (message: ClientMessage): Promise<string> => {
+    async (message: ClientMessage): Promise<string | null> => {
       const engine = engineRef.current;
       if (!engine) {
-        throw new Error('Database not initialized');
+        return null;
       }
-      const id = await engine.enqueue(message);
-      await updatePendingCount();
-      return id;
+      try {
+        const id = await engine.enqueue(message);
+        await updatePendingCount();
+        return id;
+      } catch (error) {
+        console.error('[OfflineQueue] Failed to enqueue message:', error);
+        if (mountedRef.current) {
+          setLastStorageError(error instanceof Error ? error.message : 'Failed to enqueue message');
+        }
+        return null;
+      }
     },
     [updatePendingCount]
   );
@@ -216,8 +238,29 @@ export function useOfflineQueue(defaultSendFn?: (message: ClientMessage) => Prom
   const getPendingMessages = useCallback(async () => {
     const engine = engineRef.current;
     if (!engine) return [];
-    return engine.getQueuedMessages();
+    try {
+      return await engine.getQueuedMessages();
+    } catch (error) {
+      console.error('[OfflineQueue] Failed to read pending messages:', error);
+      return [];
+    }
   }, []);
+
+  const dismissFailedMessages = useCallback(
+    async (id?: string): Promise<number> => {
+      const engine = engineRef.current;
+      if (!engine) return 0;
+      try {
+        const removed = await engine.dismissFailed(id);
+        await updatePendingCount();
+        return removed;
+      } catch (error) {
+        console.error('[OfflineQueue] Failed to dismiss failed messages:', error);
+        return 0;
+      }
+    },
+    [updatePendingCount]
+  );
 
   const cacheSession = useCallback(
     async (
@@ -231,14 +274,21 @@ export function useOfflineQueue(defaultSendFn?: (message: ClientMessage) => Prom
     ) => {
       if (!dbRef.current) return;
 
-      await dbRef.current.put('cachedSessions', {
-        sessionId,
-        messages: messages.map((m) => ({
-          ...m,
-          timestamp: m.timestamp.getTime(),
-        })),
-        updatedAt: Date.now(),
-      });
+      try {
+        await dbRef.current.put('cachedSessions', {
+          sessionId,
+          messages: messages.map((m) => ({
+            ...m,
+            timestamp: m.timestamp.getTime(),
+          })),
+          updatedAt: Date.now(),
+        });
+      } catch (error) {
+        console.error('[OfflineQueue] Failed to cache session:', error);
+        if (mountedRef.current) {
+          setLastStorageError(error instanceof Error ? error.message : 'Failed to cache session');
+        }
+      }
     },
     []
   );
@@ -246,24 +296,36 @@ export function useOfflineQueue(defaultSendFn?: (message: ClientMessage) => Prom
   const getCachedSession = useCallback(async (sessionId: string) => {
     if (!dbRef.current) return null;
 
-    const cached = await dbRef.current.get('cachedSessions', sessionId);
-    if (!cached) return null;
+    try {
+      const cached = await dbRef.current.get('cachedSessions', sessionId);
+      if (!cached) return null;
 
-    return {
-      ...cached,
-      messages: cached.messages.map((m) => ({
-        ...m,
-        timestamp: new Date(m.timestamp),
-      })),
-    };
+      return {
+        ...cached,
+        messages: cached.messages.map((m) => ({
+          ...m,
+          timestamp: new Date(m.timestamp),
+        })),
+      };
+    } catch (error) {
+      console.error('[OfflineQueue] Failed to read cached session:', error);
+      return null;
+    }
   }, []);
 
   const clearAll = useCallback(async () => {
     if (!dbRef.current) return;
 
-    await dbRef.current.clear('pendingMessages');
-    await dbRef.current.clear('cachedSessions');
-    await updatePendingCount();
+    try {
+      await dbRef.current.clear('pendingMessages');
+      await dbRef.current.clear('cachedSessions');
+      await updatePendingCount();
+    } catch (error) {
+      console.error('[OfflineQueue] Failed to clear storage:', error);
+      if (mountedRef.current) {
+        setLastStorageError(error instanceof Error ? error.message : 'Failed to clear storage');
+      }
+    }
   }, [updatePendingCount]);
 
   const registerBackgroundSync = useCallback(async () => {
@@ -289,8 +351,10 @@ export function useOfflineQueue(defaultSendFn?: (message: ClientMessage) => Prom
     isOnline,
     pendingCount,
     isSyncing,
+    lastStorageError,
     enqueueMessage,
     getPendingMessages,
+    dismissFailedMessages,
     syncPendingMessages,
     cacheSession,
     getCachedSession,

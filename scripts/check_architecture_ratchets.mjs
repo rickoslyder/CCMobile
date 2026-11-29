@@ -2,14 +2,17 @@
 /**
  * AST + Lexical Architecture Ratchets for claude-code-mobile.
  * Uses the TypeScript Compiler API for exact AST inspection (zero regex fragility on TS/TSX)
- * and a comment-/string-/char-literal-aware lexer for Lean 4 files.
+ * and a Lean 4-aware lexer (nested block comments, raw strings, interpolated strings).
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
-import { stripLeanCommentsAndLiterals } from './audit_lean_axioms.mjs';
+import {
+  FORBIDDEN_LEAN_KEYWORDS,
+  stripLeanCommentsAndLiterals,
+} from './audit_lean_axioms.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -47,132 +50,378 @@ function getLine(sf, pos) {
   return sf.getLineAndCharacterOfPosition(pos).line + 1;
 }
 
-function inspectTypeScriptFile(filePath, violations) {
-  const rel = relative(ROOT, filePath);
-  const src = readFileSync(filePath, 'utf8');
+function getPropertyNameText(name) {
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) {
+    return name.text;
+  }
+  return null;
+}
+
+function getStringLiteralText(expr) {
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+    return expr.text;
+  }
+  return null;
+}
+
+/**
+ * Unwrap parenthesized expressions, type assertions, non-null assertions,
+ * satisfies expressions, and comma-operator sequences `(0, fn)`.
+ */
+function unwrapCallee(expr) {
+  let cur = expr;
+  while (true) {
+    if (ts.isParenthesizedExpression(cur)) {
+      cur = cur.expression;
+    } else if (ts.isAsExpression(cur) || ts.isTypeAssertionExpression(cur) || ts.isSatisfiesExpression(cur)) {
+      cur = cur.expression;
+    } else if (ts.isNonNullExpression(cur)) {
+      cur = cur.expression;
+    } else if (
+      ts.isBinaryExpression(cur) &&
+      cur.operatorToken.kind === ts.SyntaxKind.CommaToken
+    ) {
+      cur = cur.right;
+    } else {
+      return cur;
+    }
+  }
+}
+
+function unwrapParensOnly(expr) {
+  let cur = expr;
+  while (ts.isParenthesizedExpression(cur)) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function isJsonParseCall(expr, sf) {
+  const inner = unwrapParensOnly(expr);
+  if (!ts.isCallExpression(inner)) return false;
+  const callee = unwrapCallee(inner.expression);
+  if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'parse') {
+    const objText = callee.expression.getText(sf);
+    return objText === 'JSON' || objText === 'globalThis.JSON' || objText === 'window.JSON';
+  }
+  if (
+    ts.isElementAccessExpression(callee) &&
+    getStringLiteralText(callee.argumentExpression) === 'parse'
+  ) {
+    const objText = callee.expression.getText(sf);
+    return objText === 'JSON' || objText === 'globalThis.JSON' || objText === 'window.JSON';
+  }
+  return false;
+}
+
+function validateJwtVerifyAlgorithmsOption(optsArg) {
+  if (!optsArg || !ts.isObjectLiteralExpression(optsArg)) {
+    return 'jwt.verify() must specify an explicit options object with a non-empty "algorithms" allowlist';
+  }
+
+  let algorithmsProp = null;
+  for (const prop of optsArg.properties) {
+    if (ts.isPropertyAssignment(prop) && getPropertyNameText(prop.name) === 'algorithms') {
+      algorithmsProp = prop;
+      break;
+    }
+  }
+
+  if (!algorithmsProp) {
+    return 'jwt.verify() must specify an explicit "algorithms" allowlist';
+  }
+
+  let init = algorithmsProp.initializer;
+  while (
+    ts.isParenthesizedExpression(init) ||
+    ts.isAsExpression(init) ||
+    ts.isSatisfiesExpression(init)
+  ) {
+    init = init.expression;
+  }
+
+  if (!ts.isArrayLiteralExpression(init) || init.elements.length === 0) {
+    return 'jwt.verify() "algorithms" allowlist must be a non-empty string array literal';
+  }
+
+  for (const el of init.elements) {
+    const alg = getStringLiteralText(el);
+    if (!alg) {
+      return 'jwt.verify() "algorithms" entries must be static string literals';
+    }
+    if (alg.trim().toLowerCase() === 'none') {
+      return 'jwt.verify() "algorithms" allowlist must never include "none"';
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Inspect TypeScript/TSX source text via the TypeScript Compiler API.
+ * Exported for deterministic self-tests verifying bypass detection.
+ */
+export function inspectTypeScriptSource(filePath, src, violations = []) {
+  const rel = filePath.startsWith(ROOT) ? relative(ROOT, filePath) : filePath;
   const scriptKind = filePath.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
   const sf = ts.createSourceFile(filePath, src, ts.ScriptTarget.Latest, true, scriptKind);
-  const isTestFile = rel.includes('/tests/') || rel.endsWith('.test.ts') || rel.endsWith('.test.tsx');
+  const isTestFile =
+    rel.includes('/tests/') || rel.endsWith('.test.ts') || rel.endsWith('.test.tsx');
   const isDts = filePath.endsWith('.d.ts');
 
   const importedChildProcExecNames = new Set();
   const importedChildProcNamespaces = new Set();
+  const importedJwtVerifyNames = new Set();
+  const importedJwtNamespaces = new Set();
 
-  function visit(node) {
-    // 1. Track child_process imports for precise exec/execSync detection
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      const mod = node.moduleSpecifier.text;
-      if (mod === 'child_process' || mod === 'node:child_process') {
-        const clause = node.importClause;
-        if (clause?.namedBindings) {
-          if (ts.isNamespaceImport(clause.namedBindings)) {
-            importedChildProcNamespaces.add(clause.namedBindings.name.text);
-          } else if (ts.isNamedImports(clause.namedBindings)) {
-            for (const el of clause.namedBindings.elements) {
-              const orig = el.propertyName ? el.propertyName.text : el.name.text;
-              if (orig === 'exec' || orig === 'execSync') {
-                importedChildProcExecNames.add(el.name.text);
-                violations.push(
-                  `${rel}:${getLine(sf, el.getStart(sf))}: forbidden child_process import "${orig}" (use execFile/spawn without shell)`
-                );
-              }
+  function recordModuleImport(mod, clause) {
+    if (mod === 'child_process' || mod === 'node:child_process') {
+      if (clause?.name) {
+        importedChildProcNamespaces.add(clause.name.text);
+      }
+      if (clause?.namedBindings) {
+        if (ts.isNamespaceImport(clause.namedBindings)) {
+          importedChildProcNamespaces.add(clause.namedBindings.name.text);
+        } else if (ts.isNamedImports(clause.namedBindings)) {
+          for (const el of clause.namedBindings.elements) {
+            const orig = el.propertyName ? el.propertyName.text : el.name.text;
+            if (orig === 'exec' || orig === 'execSync') {
+              importedChildProcExecNames.add(el.name.text);
+              violations.push(
+                `${rel}:${getLine(sf, el.getStart(sf))}: forbidden child_process import "${orig}" (use execFile/spawn without shell)`
+              );
             }
           }
         }
       }
     }
 
-    // 2. Ban explicit `any` across all TS/TSX source files (skip generated next-env.d.ts)
+    if (mod === 'jsonwebtoken') {
+      if (clause?.name) {
+        importedJwtNamespaces.add(clause.name.text);
+      }
+      if (clause?.namedBindings) {
+        if (ts.isNamespaceImport(clause.namedBindings)) {
+          importedJwtNamespaces.add(clause.namedBindings.name.text);
+        } else if (ts.isNamedImports(clause.namedBindings)) {
+          for (const el of clause.namedBindings.elements) {
+            const orig = el.propertyName ? el.propertyName.text : el.name.text;
+            if (orig === 'verify') {
+              importedJwtVerifyNames.add(el.name.text);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  function visit(node) {
+    // 1. Track ESM imports & CommonJS require() for child_process and jsonwebtoken
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      recordModuleImport(node.moduleSpecifier.text, node.importClause);
+    }
+
+    if (
+      ts.isVariableDeclaration(node) &&
+      node.initializer &&
+      ts.isCallExpression(node.initializer) &&
+      ts.isIdentifier(node.initializer.expression) &&
+      node.initializer.expression.text === 'require' &&
+      node.initializer.arguments.length === 1
+    ) {
+      const reqMod = getStringLiteralText(node.initializer.arguments[0]);
+      if (reqMod === 'child_process' || reqMod === 'node:child_process') {
+        if (ts.isIdentifier(node.name)) {
+          importedChildProcNamespaces.add(node.name.text);
+        } else if (ts.isObjectBindingPattern(node.name)) {
+          for (const el of node.name.elements) {
+            const orig = el.propertyName ? getPropertyNameText(el.propertyName) : (ts.isIdentifier(el.name) ? el.name.text : null);
+            if ((orig === 'exec' || orig === 'execSync') && ts.isIdentifier(el.name)) {
+              importedChildProcExecNames.add(el.name.text);
+              violations.push(
+                `${rel}:${getLine(sf, el.getStart(sf))}: forbidden child_process require "${orig}"`
+              );
+            }
+          }
+        }
+      } else if (reqMod === 'jsonwebtoken') {
+        if (ts.isIdentifier(node.name)) {
+          importedJwtNamespaces.add(node.name.text);
+        } else if (ts.isObjectBindingPattern(node.name)) {
+          for (const el of node.name.elements) {
+            const orig = el.propertyName ? getPropertyNameText(el.propertyName) : (ts.isIdentifier(el.name) ? el.name.text : null);
+            if (orig === 'verify' && ts.isIdentifier(el.name)) {
+              importedJwtVerifyNames.add(el.name.text);
+            }
+          }
+        }
+      }
+    }
+
+    // Track destructuring from an imported child_process/jsonwebtoken namespace
+    if (
+      ts.isVariableDeclaration(node) &&
+      node.initializer &&
+      ts.isIdentifier(node.initializer) &&
+      ts.isObjectBindingPattern(node.name)
+    ) {
+      const srcName = node.initializer.text;
+      if (importedChildProcNamespaces.has(srcName)) {
+        for (const el of node.name.elements) {
+          const orig = el.propertyName ? getPropertyNameText(el.propertyName) : (ts.isIdentifier(el.name) ? el.name.text : null);
+          if ((orig === 'exec' || orig === 'execSync') && ts.isIdentifier(el.name)) {
+            importedChildProcExecNames.add(el.name.text);
+            violations.push(
+              `${rel}:${getLine(sf, el.getStart(sf))}: forbidden destructured child_process "${orig}"`
+            );
+          }
+        }
+      }
+      if (importedJwtNamespaces.has(srcName)) {
+        for (const el of node.name.elements) {
+          const orig = el.propertyName ? getPropertyNameText(el.propertyName) : (ts.isIdentifier(el.name) ? el.name.text : null);
+          if (orig === 'verify' && ts.isIdentifier(el.name)) {
+            importedJwtVerifyNames.add(el.name.text);
+          }
+        }
+      }
+    }
+
+    // 2. Ban explicit `any` across all TS/TSX source files (skip generated .d.ts)
     if (!isDts && node.kind === ts.SyntaxKind.AnyKeyword) {
       violations.push(`${rel}:${getLine(sf, node.getStart(sf))}: explicit "any" type is forbidden`);
     }
 
-    // 3. Ban `shell: true`
-    if (
-      ts.isPropertyAssignment(node) &&
-      ((ts.isIdentifier(node.name) && node.name.text === 'shell') ||
-        (ts.isStringLiteral(node.name) && node.name.text === 'shell')) &&
-      node.initializer.kind === ts.SyntaxKind.TrueKeyword
-    ) {
-      violations.push(`${rel}:${getLine(sf, node.getStart(sf))}: forbidden "shell: true" in subprocess options`);
+    // 3. Ban ANY `shell` option other than explicit `shell: false` (catches `shell: true`, `shell: '/bin/sh'`, shorthand `{ shell }`)
+    if (ts.isPropertyAssignment(node) && getPropertyNameText(node.name) === 'shell') {
+      if (node.initializer.kind !== ts.SyntaxKind.FalseKeyword) {
+        violations.push(
+          `${rel}:${getLine(sf, node.getStart(sf))}: forbidden non-false "shell" option (must explicitly specify "shell: false")`
+        );
+      }
+    }
+    if (ts.isShorthandPropertyAssignment(node) && node.name.text === 'shell') {
+      violations.push(
+        `${rel}:${getLine(sf, node.getStart(sf))}: forbidden shorthand "{ shell }" option (must explicitly specify "shell: false")`
+      );
     }
 
     // 4. Ban dangerouslySetInnerHTML
     if (ts.isJsxAttribute(node) && node.name.getText(sf) === 'dangerouslySetInnerHTML') {
-      violations.push(`${rel}:${getLine(sf, node.getStart(sf))}: forbidden JSX attribute "dangerouslySetInnerHTML"`);
+      violations.push(
+        `${rel}:${getLine(sf, node.getStart(sf))}: forbidden JSX attribute "dangerouslySetInnerHTML"`
+      );
     }
     if (
       ts.isPropertyAssignment(node) &&
-      ((ts.isIdentifier(node.name) && node.name.text === 'dangerouslySetInnerHTML') ||
-        (ts.isStringLiteral(node.name) && node.name.text === 'dangerouslySetInnerHTML'))
+      getPropertyNameText(node.name) === 'dangerouslySetInnerHTML'
     ) {
-      violations.push(`${rel}:${getLine(sf, node.getStart(sf))}: forbidden property "dangerouslySetInnerHTML"`);
+      violations.push(
+        `${rel}:${getLine(sf, node.getStart(sf))}: forbidden property "dangerouslySetInnerHTML"`
+      );
+    }
+    if (
+      ts.isShorthandPropertyAssignment(node) &&
+      node.name.text === 'dangerouslySetInnerHTML'
+    ) {
+      violations.push(
+        `${rel}:${getLine(sf, node.getStart(sf))}: forbidden shorthand "dangerouslySetInnerHTML"`
+      );
     }
 
-    // 5. Ban eval(...) and new Function(...)
+    // 5. Ban direct, indirect `(0, eval)`, and property/element-access `eval` / `Function`,
+    //    child_process `exec`/`execSync`, and unguarded `jsonwebtoken.verify`
     if (ts.isCallExpression(node)) {
-      if (ts.isIdentifier(node.expression)) {
-        const fn = node.expression.text;
+      const callee = unwrapCallee(node.expression);
+
+      if (ts.isIdentifier(callee)) {
+        const fn = callee.text;
         if (fn === 'eval' || fn === 'Function') {
-          violations.push(`${rel}:${getLine(sf, node.getStart(sf))}: forbidden dynamic code execution "${fn}()"`);
+          violations.push(
+            `${rel}:${getLine(sf, node.getStart(sf))}: forbidden dynamic code execution "${fn}()"`,
+          );
         }
         if (fn === 'exec' || fn === 'execSync' || importedChildProcExecNames.has(fn)) {
-          violations.push(`${rel}:${getLine(sf, node.getStart(sf))}: forbidden shell command call "${fn}()"`);
+          violations.push(
+            `${rel}:${getLine(sf, node.getStart(sf))}: forbidden shell command call "${fn}()"`,
+          );
         }
-      }
+        if (importedJwtVerifyNames.has(fn)) {
+          const err = validateJwtVerifyAlgorithmsOption(node.arguments[2]);
+          if (err) {
+            violations.push(`${rel}:${getLine(sf, node.getStart(sf))}: ${err}`);
+          }
+        }
+      } else if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) {
+        const prop = ts.isPropertyAccessExpression(callee)
+          ? callee.name.text
+          : getStringLiteralText(callee.argumentExpression);
+        const objText = callee.expression.getText(sf);
 
-      if (ts.isPropertyAccessExpression(node.expression)) {
-        const prop = node.expression.name.text;
-        const objText = node.expression.expression.getText(sf);
+        if (prop === 'eval' || prop === 'Function') {
+          violations.push(
+            `${rel}:${getLine(sf, node.getStart(sf))}: forbidden dynamic code execution "${objText}.${prop}()"`,
+          );
+        }
 
-        // Ban child_process namespace exec / execSync
         if (
           (prop === 'exec' || prop === 'execSync') &&
           (importedChildProcNamespaces.has(objText) || prop === 'execSync')
         ) {
-          violations.push(`${rel}:${getLine(sf, node.getStart(sf))}: forbidden "${objText}.${prop}()"`);
+          violations.push(
+            `${rel}:${getLine(sf, node.getStart(sf))}: forbidden "${objText}.${prop}()"`,
+          );
         }
 
-        // Ban unguarded jwt.verify without explicit algorithms allowlist
-        if (prop === 'verify' && (objText === 'jwt' || objText.endsWith('.jwt'))) {
-          const optsArg = node.arguments[2];
-          let hasAlgorithms = false;
-          if (optsArg && ts.isObjectLiteralExpression(optsArg)) {
-            hasAlgorithms = optsArg.properties.some(
-              (p) =>
-                ts.isPropertyAssignment(p) &&
-                ((ts.isIdentifier(p.name) && p.name.text === 'algorithms') ||
-                  (ts.isStringLiteral(p.name) && p.name.text === 'algorithms'))
-            );
-          }
-          if (!hasAlgorithms) {
-            violations.push(
-              `${rel}:${getLine(sf, node.getStart(sf))}: jwt.verify() must specify an explicit "algorithms" allowlist`
-            );
+        if (
+          prop === 'verify' &&
+          (importedJwtNamespaces.has(objText) || objText === 'jwt' || objText.endsWith('.jwt'))
+        ) {
+          const err = validateJwtVerifyAlgorithmsOption(node.arguments[2]);
+          if (err) {
+            violations.push(`${rel}:${getLine(sf, node.getStart(sf))}: ${err}`);
           }
         }
       }
     }
 
-    if (
-      ts.isNewExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === 'Function'
-    ) {
-      violations.push(`${rel}:${getLine(sf, node.getStart(sf))}: forbidden "new Function()"`);
-    }
-
-    // 6. Ban unsafe `JSON.parse(...) as ...` in production source files
-    if (!isTestFile && ts.isAsExpression(node)) {
-      const expr = node.expression;
-      if (
-        ts.isCallExpression(expr) &&
-        ts.isPropertyAccessExpression(expr.expression) &&
-        expr.expression.expression.getText(sf) === 'JSON' &&
-        expr.expression.name.text === 'parse'
+    if (ts.isNewExpression(node)) {
+      const callee = unwrapCallee(node.expression);
+      if (ts.isIdentifier(callee) && callee.text === 'Function') {
+        violations.push(`${rel}:${getLine(sf, node.getStart(sf))}: forbidden "new Function()"`);
+      } else if (
+        (ts.isPropertyAccessExpression(callee) && callee.name.text === 'Function') ||
+        (ts.isElementAccessExpression(callee) &&
+          getStringLiteralText(callee.argumentExpression) === 'Function')
       ) {
         violations.push(
-          `${rel}:${getLine(sf, node.getStart(sf))}: unsafe "JSON.parse(...) as ..." cast in production code; use a runtime validator`
+          `${rel}:${getLine(sf, node.getStart(sf))}: forbidden "new ${callee.getText(sf)}()"`,
+        );
+      }
+    }
+
+    // 6. Ban unsafe typed `JSON.parse(...)` casts & direct typed assignments in production code
+    if (!isTestFile) {
+      if (
+        (ts.isAsExpression(node) ||
+          ts.isTypeAssertionExpression(node) ||
+          ts.isSatisfiesExpression(node)) &&
+        node.type.kind !== ts.SyntaxKind.UnknownKeyword &&
+        isJsonParseCall(node.expression, sf)
+      ) {
+        violations.push(
+          `${rel}:${getLine(sf, node.getStart(sf))}: unsafe typed JSON.parse(...) cast in production code; assign to unknown and use a runtime validator`
+        );
+      }
+      if (
+        ts.isVariableDeclaration(node) &&
+        node.type &&
+        node.type.kind !== ts.SyntaxKind.UnknownKeyword &&
+        node.initializer &&
+        isJsonParseCall(node.initializer, sf)
+      ) {
+        violations.push(
+          `${rel}:${getLine(sf, node.getStart(sf))}: unsafe typed JSON.parse(...) variable annotation in production code; type as unknown and validate at runtime`
         );
       }
     }
@@ -181,6 +430,12 @@ function inspectTypeScriptFile(filePath, violations) {
   }
 
   visit(sf);
+  return violations;
+}
+
+function inspectTypeScriptFile(filePath, violations) {
+  const src = readFileSync(filePath, 'utf8');
+  inspectTypeScriptSource(filePath, src, violations);
 }
 
 function checkLeanFiles(violations) {
@@ -190,7 +445,6 @@ function checkLeanFiles(violations) {
     return;
   }
 
-  const forbidden = new Set(['sorry', 'axiom', 'native_decide']);
   for (const filePath of leanFiles) {
     const rel = relative(ROOT, filePath);
     const stripped = stripLeanCommentsAndLiterals(readFileSync(filePath, 'utf8'));
@@ -198,7 +452,7 @@ function checkLeanFiles(violations) {
     for (let i = 0; i < lines.length; i += 1) {
       const tokens = lines[i].match(/[A-Za-z_][A-Za-z0-9_']*/g) || [];
       for (const tok of tokens) {
-        if (forbidden.has(tok)) {
+        if (FORBIDDEN_LEAN_KEYWORDS.has(tok)) {
           violations.push(`${rel}:${i + 1}: forbidden Lean construct "${tok}"`);
         }
       }
@@ -217,6 +471,9 @@ function checkPortabilityAndTlaPin(violations) {
     }
     if (!content.includes('tla2tools-v1.7.4.jar')) {
       violations.push('scripts/run_tla.py: missing tla2tools-v1.7.4.jar pin');
+    }
+    if (!content.includes('-coverage')) {
+      violations.push('scripts/run_tla.py: missing TLC -coverage dead-action check');
     }
   }
 
@@ -241,7 +498,6 @@ function checkPortabilityAndTlaPin(violations) {
     );
     for (const f of files) {
       const rel = relative(ROOT, f);
-      // Skip legacy systemd install scripts (explicitly out-of-scope untouched files)
       if (
         rel === 'scripts/install.sh' ||
         rel === 'scripts/start-dev.sh' ||
@@ -295,7 +551,12 @@ function main() {
   checkPortabilityAndTlaPin(violations);
 
   // Verify Lean generated tables match live packages/shared tables and audit all axioms
-  runSubcheck('Lean table export --check', process.execPath, ['scripts/export_state_tables.mjs', '--check'], violations);
+  runSubcheck(
+    'Lean table export --check',
+    process.execPath,
+    ['scripts/export_state_tables.mjs', '--check'],
+    violations
+  );
   runSubcheck('Lean axiom audit', process.execPath, ['scripts/audit_lean_axioms.mjs'], violations);
 
   if (violations.length > 0) {
@@ -311,4 +572,6 @@ function main() {
   );
 }
 
-main();
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main();
+}

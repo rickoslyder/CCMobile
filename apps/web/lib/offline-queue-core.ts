@@ -1,5 +1,6 @@
 import {
   LIMITS,
+  isQueueItemTerminal,
   transitionQueueItem,
   type ClientMessage,
   type QueueItemState,
@@ -90,9 +91,22 @@ export class OfflineQueueEngine {
     return this.activeSync !== null;
   }
 
+  private async pruneExcessFailedEntries(): Promise<number> {
+    const all = await this.store.getAllOrdered();
+    const failedEntries = all.filter((entry) => entry.status === 'failed');
+    if (failedEntries.length <= this.maxItems) {
+      return 0;
+    }
+    const excess = failedEntries.length - this.maxItems;
+    for (let i = 0; i < excess; i += 1) {
+      await this.store.delete(failedEntries[i].id);
+    }
+    return excess;
+  }
+
   async enqueue(message: ClientMessage, now: number = Date.now()): Promise<string> {
-    const currentCount = await this.store.count();
-    if (currentCount >= this.maxItems) {
+    const activeCount = await this.count();
+    if (activeCount >= this.maxItems) {
       throw new Error(`Offline queue is full (max ${this.maxItems} messages)`);
     }
 
@@ -113,6 +127,7 @@ export class OfflineQueueEngine {
     };
 
     await this.store.add(entry);
+    await this.pruneExcessFailedEntries();
     return id;
   }
 
@@ -140,12 +155,51 @@ export class OfflineQueueEngine {
       }
     }
 
+    await this.pruneExcessFailedEntries();
     return recovered;
   }
 
   async getQueuedMessages(): Promise<StoredQueueEntry[]> {
     const all = await this.store.getAllOrdered();
     return all.filter((entry) => entry.status === 'queued');
+  }
+
+  async getFailedMessages(): Promise<StoredQueueEntry[]> {
+    const all = await this.store.getAllOrdered();
+    return all.filter((entry) => entry.status === 'failed');
+  }
+
+  async dismissFailed(id?: string): Promise<number> {
+    if (id !== undefined) {
+      const existing = await this.store.get(id);
+      if (existing && existing.status === 'failed') {
+        await this.store.delete(id);
+        return 1;
+      }
+      return 0;
+    }
+    const failed = await this.getFailedMessages();
+    for (const entry of failed) {
+      await this.store.delete(entry.id);
+    }
+    return failed.length;
+  }
+
+  async retryFailed(id: string): Promise<boolean> {
+    const existing = await this.store.get(id);
+    if (!existing || existing.status !== 'failed') {
+      return false;
+    }
+    const activeCount = await this.count();
+    if (activeCount >= this.maxItems) {
+      throw new Error(`Offline queue is full (max ${this.maxItems} messages)`);
+    }
+    await this.store.put({
+      ...existing,
+      attempts: 0,
+      status: 'queued',
+    });
+    return true;
   }
 
   async sync(sendFn: (message: ClientMessage) => Promise<boolean>): Promise<SyncSummary> {
@@ -210,10 +264,28 @@ export class OfflineQueueEngine {
       }
     }
 
+    if (summary.failed > 0) {
+      await this.pruneExcessFailedEntries();
+    }
     return summary;
   }
 
+  /**
+   * Count active (non-terminal) entries only — terminal 'failed'/'acked' entries
+   * never lock out active queue capacity.
+   */
   async count(): Promise<number> {
+    const all = await this.store.getAllOrdered();
+    let active = 0;
+    for (const entry of all) {
+      if (!isQueueItemTerminal(entry.status)) {
+        active += 1;
+      }
+    }
+    return active;
+  }
+
+  async countAll(): Promise<number> {
     return this.store.count();
   }
 

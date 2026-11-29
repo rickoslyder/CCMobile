@@ -37,7 +37,7 @@ export type ServerMessage =
   | { type: 'git-diff-result'; projectPath: string; file?: string; diff: string }
   | { type: 'ack'; idempotencyKey: string; sessionId: string; duplicate: boolean }
   | { type: 'pong' }
-  | { type: 'error'; message: string; code?: string }
+  | { type: 'error'; message: string; code?: string; idempotencyKey?: string }
   | { type: 'connected'; version: string };
 
 // ============================================================================
