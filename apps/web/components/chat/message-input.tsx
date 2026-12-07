@@ -21,10 +21,15 @@ export function MessageInput({
   const [value, setValue] = useState('');
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [hasSpeechSupport, setHasSpeechSupport] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const recognitionRef = useRef<SpeechRecognition | null>(null);
+  const onVoiceInputRef = useRef(onVoiceInput);
 
-  // Auto-resize textarea
+  useEffect(() => {
+    onVoiceInputRef.current = onVoiceInput;
+  }, [onVoiceInput]);
+
   useEffect(() => {
     const textarea = textareaRef.current;
     if (textarea) {
@@ -33,41 +38,56 @@ export function MessageInput({
     }
   }, [value]);
 
-  // Initialize speech recognition
   useEffect(() => {
-    if (typeof window !== 'undefined' && 'webkitSpeechRecognition' in window) {
-      const SpeechRecognitionConstructor = window.webkitSpeechRecognition;
-      if (!SpeechRecognitionConstructor) return;
-      const recognition = new SpeechRecognitionConstructor();
-      recognition.continuous = false;
-      recognition.interimResults = true;
-      recognition.lang = 'en-US';
-
-      recognition.onresult = (event) => {
-        const transcript = Array.from(event.results)
-          .map((result) => result[0].transcript)
-          .join('');
-
-        if (event.results[0].isFinal) {
-          setValue((prev) => prev + transcript);
-          setIsTranscribing(false);
-          onVoiceInput?.(transcript);
-        }
-      };
-
-      recognition.onerror = (event) => {
-        console.error('Speech recognition error:', event.error);
-        setIsRecording(false);
-        setIsTranscribing(false);
-      };
-
-      recognition.onend = () => {
-        setIsRecording(false);
-      };
-
-      recognitionRef.current = recognition;
+    if (typeof window === 'undefined' || !('webkitSpeechRecognition' in window)) {
+      return;
     }
-  }, [onVoiceInput]);
+
+    const SpeechRecognitionConstructor = window.webkitSpeechRecognition;
+    if (!SpeechRecognitionConstructor) return;
+
+    const recognition = new SpeechRecognitionConstructor();
+    recognition.continuous = false;
+    recognition.interimResults = true;
+    recognition.lang = 'en-US';
+
+    recognition.onresult = (event) => {
+      const transcript = Array.from(event.results)
+        .map((result) => result[0].transcript)
+        .join('');
+
+      if (event.results[0]?.isFinal) {
+        setValue((prev) => prev + transcript);
+        setIsTranscribing(false);
+        onVoiceInputRef.current?.(transcript);
+      }
+    };
+
+    recognition.onerror = (event) => {
+      console.error('Speech recognition error:', event.error);
+      setIsRecording(false);
+      setIsTranscribing(false);
+    };
+
+    recognition.onend = () => {
+      setIsRecording(false);
+    };
+
+    recognitionRef.current = recognition;
+    setHasSpeechSupport(true);
+
+    return () => {
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.onend = null;
+      try {
+        recognition.abort();
+      } catch {
+        // Ignore abort error if not active
+      }
+      recognitionRef.current = null;
+    };
+  }, []);
 
   const handleSend = useCallback(() => {
     const trimmed = value.trim();
@@ -75,7 +95,6 @@ export function MessageInput({
       onSend(trimmed);
       setValue('');
 
-      // Reset textarea height
       if (textareaRef.current) {
         textareaRef.current.style.height = 'auto';
       }
@@ -83,7 +102,6 @@ export function MessageInput({
   }, [value, disabled, onSend]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    // Send on Enter (without shift)
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSend();
@@ -108,8 +126,7 @@ export function MessageInput({
   return (
     <div className="border-t bg-background p-4 pb-safe-bottom">
       <div className="flex items-end gap-2 max-w-3xl mx-auto">
-        {/* Voice input button */}
-        {recognitionRef.current && (
+        {hasSpeechSupport && (
           <Button
             type="button"
             variant="ghost"
@@ -131,7 +148,6 @@ export function MessageInput({
           </Button>
         )}
 
-        {/* Text input */}
         <div className="flex-1 relative">
           <textarea
             ref={textareaRef}
@@ -150,7 +166,6 @@ export function MessageInput({
             )}
           />
 
-          {/* Character count (optional) */}
           {value.length > 500 && (
             <div className="absolute right-14 bottom-3 text-xs text-muted-foreground">
               {value.length}
@@ -158,7 +173,6 @@ export function MessageInput({
           )}
         </div>
 
-        {/* Send button */}
         <Button
           type="button"
           size="icon-lg"
@@ -170,7 +184,6 @@ export function MessageInput({
         </Button>
       </div>
 
-      {/* Recording indicator */}
       {isRecording && (
         <div className="flex items-center justify-center gap-2 mt-2 text-sm text-red-500">
           <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />

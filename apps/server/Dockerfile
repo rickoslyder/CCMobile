@@ -30,9 +30,11 @@ RUN npm install -g @anthropic-ai/claude-code
 # Install git for git operations
 RUN apk add --no-cache git curl
 
-# Copy built files
+# Copy built files (including workspace @claude-code-mobile/shared for node_modules symlink)
 COPY --from=builder /app/apps/server/dist ./dist
 COPY --from=builder /app/apps/server/package*.json ./
+COPY --from=builder /app/packages/shared/package.json ./packages/shared/package.json
+COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
 COPY --from=builder /app/node_modules ./node_modules
 
 # Create non-root user
